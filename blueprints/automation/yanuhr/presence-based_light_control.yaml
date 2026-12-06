@@ -1,261 +1,1514 @@
-blueprint:
-  name: Spoľahlivé osvetlenie pomocou FP2 + PIR
-  description: >
-    Automatické ovládanie osvetlenia na základe detekcie prítomnosti pomocou Aqara FP2
-    a PIR senzora. Vyžaduje súčasnú detekciu oboma senzormi pre zapnutie a
-    nepretržitú absenciu detekcie pre vypnutie. Zohľadňuje stav rolety a zabezpečuje,
-    že svetlo nezostane zapnuté, ak v miestnosti nikto nie je.
+# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V9
+# Architektúra: jeden dlhodobo bežiaci controller (mode: single), interný stavový
+# automat prítomnosti (Layer A) a samostatná politika osvetlenia (Layer B).
+# Bez helperov, bez perzistentného úložiska. Runtime stav zaniká pri reštarte/reload.
+#
+# Minimálna verzia HA: 2025.4.0 (aktualizácia script variables vo vonkajšom scope,
+# input sections, native template types, moderná syntax trigger/action).
+#
+# Čakanie: wait_template nad živými stavmi (nie templated state-trigger entity_id).
+# Snapshot/poll: zvyšková race medzi last live-read a commit/service zostáva.
+# UNVERIFIED PIR motion = entry provenance (nie session).
+# V8: entry evidence transfer UNVERIFIED→PENDING_VACANCY; expire obsolete/pending
+# before light attribution; watchdog caps all auth channels; init fres.ok gate.
+# V9: only command metadata that can explain the observed light transition may
+# block manual OFF (unrelated obsolete ON must not suppress external OFF).
 
+blueprint:
+  name: Autonómne osvetlenie (FP2 + PIR)
+  author: yanuhr
+  description: >
+    Plne autonómne osvetlenie miestnosti fúziou Aqara FP2 (mmWave) a PIR (napr. Eve Motion).
+
+
+    **Stratégia senzorov**
+
+    - Novú obsadenosť potvrdzuje kombinácia FP2 (hlavná alebo interferenčná zóna) + skutočný PIR pohyb (OFF→ON).
+
+    - FP2 samotný (pri nakonfigurovanom PIR) nezapne svetlo — ochrana proti ghost occupancy.
+
+    - Po potvrdení dokáže hlavná zóna FP2 udržať obsadenosť bez periodického PIR (stacionárna osoba).
+
+    - Interferenčná zóna má nižšiu dôveru a len časovo ohraničené udržanie podľa PIR.
+
+    - Odchod spúšťa krátky vacancy countdown; prísna anti-ghost obnova (default) vyžaduje čerstvý PIR.
+
+
+    **Roleta**
+
+    - Zatvorená / zatvára sa + potvrdená obsadenosť → svetlo ON (vyžaduje pozitívne potvrdený stav).
+
+    - Otvorená / otvára sa → svetlo OFF okamžite (bez oneskorenia).
+
+    - Okamžitá reakcia na pohyb vyžaduje, aby integrácia rolety reportovala stavy `opening` / `closing`.
+
+
+    **Časovanie odchodu (orientačné)**
+
+    - PIR retencia (default 5 s): od poslednej skutočnej PIR aktivácie (OFF→ON), len kým PIR ostáva ON.
+      Po FP2 vacancy sa celý interval nepripočítava znova — berie sa neskôr z (FP2 clear, koniec zvyšnej PIR retencie).
+
+    - Vacancy delay (default 5 s) po strate platnej retencie.
+
+    - Cieľ ~10–15 s od fyzického odchodu platí len ak senzory včas reportujú vacancy;
+      persistentný FP2 ghost to znemožní. Ghost rejection nikdy neblokuje vacancy deadline.
+
+
+    **Obmedzenia**
+
+    - Runtime stav neprežije reštart HA ani reload automatizácie.
+
+    - Snapshot + wait_template nezachytí spoľahlivo každý krátky medzikrok počas service callov.
+
+    - Persistentný FP2 ghost vs stacionárna osoba nie sú spoľahlivo odlíšiteľné; watchdog je voliteľný.
+
+    - Bez PIR (zámerne) beží FP2-only režim bez účinnej anti-ghost ochrany.
+
+
+    Odporúčaný default: 24h prevádzka, vacancy 5 s, PIR retencia 5 s, interference 10 s, strict recovery zapnuté.
   domain: automation
+  homeassistant:
+    min_version: 2025.4.0
+
   input:
     zone1_sensor:
-      name: FP2 senzor prítomnosti (zóna 1)
-      description: Vyberte Aqara FP2 senzor prítomnosti pre hlavnú zónu miestnosti
+      name: FP2 senzor prítomnosti (hlavná zóna)
+      description: Aqara FP2 binary sensor pre hlavnú zónu miestnosti (povinné).
       selector:
         entity:
           domain: binary_sensor
+          multiple: false
 
     interference_zone_sensor:
       name: FP2 senzor prítomnosti (interferenčná zóna)
-      description: Vyberte Aqara FP2 senzor prítomnosti pre interferenčnú zónu
+      description: >
+        Voliteľná interferenčná / okrajová zóna FP2. Nemala by reprezentovať miesto
+        dlhodobého sedenia. Prázdne = interferenčná zóna sa nepoužíva.
+      default: ""
       selector:
         entity:
           domain: binary_sensor
+          multiple: false
 
     pir_sensor:
-      name: PIR senzor pohybu (voliteľné)
-      description: Vyberte PIR senzor pohybu pre potvrdenie prítomnosti v interferenčnej zóne
+      name: PIR senzor pohybu
+      description: >
+        Voliteľný PIR (napr. Eve Motion) na potvrdenie vstupu a anti-ghost filtrovanie.
+        Prázdne = FP2-only režim (ghost filtering je neúčinný). Výpadok nakonfigurovaného
+        PIR sa nepovažuje za FP2-only fallback.
+      default: ""
       selector:
         entity:
           domain: binary_sensor
+          multiple: false
 
     target_light:
       name: Ovládané svetlo
-      description: Vyberte svetlo, ktoré sa má ovládať
+      description: Svetlo ovládané touto automatizáciou (povinné).
       selector:
         entity:
           domain: light
+          multiple: false
 
     window_cover:
-      name: Roleta (voliteľné)
-      description: Vyberte roletu, ktorá musí byť zatvorená pre zapnutie svetla
+      name: Roleta
+      description: >
+        Voliteľná roleta. Otvorená/otvára sa = prirodzené svetlo, umelé osvetlenie OFF.
+        Prázdne = bez restrikcie rolety. Nedostupná roleta sa nepovažuje za zatvorenú
+        a nepovoľuje nové automatické zapnutie.
+      default: ""
       selector:
         entity:
           domain: cover
+          multiple: false
 
     notification_services:
-      name: Notifikačné služby (voliteľné)
+      name: Notifikačné služby
       description: >
-        Zadajte názvy notifikačných služieb pre debug výstup.
-        Môžete zadať viacero služieb, každú na nový riadok.
+        Voliteľné služby pre diagnostické notifikácie (každá na nový riadok),
+        napr. notify.mobile_app_xxx. Prázdne = len Logbook (ak je udalosť).
       default: []
       selector:
         text:
           multiple: true
 
-    vypinacie_oneskorenie:
-      name: Oneskorenie vypnutia
-      description: Čas v sekundách po ktorom sa svetlo zhasne
-      default: 60
-      selector:
-        number:
-          min: 10
-          max: 3600
-          step: 1
-          unit_of_measurement: s
+    timing_section:
+      name: Časovanie
+      icon: mdi:timer-outline
+      description: Oneskorenia obsadenosti a vacancy.
+      input:
+        vypinacie_oneskorenie:
+          name: Oneskorenie vypnutia (vacancy delay)
+          description: >
+            Sekundy po strate platnej retencie obsadenosti, kým sa potvrdí vacancy a zhasne svetlo.
+            Cieľ reálneho odchodu ~10–15 s zahŕňa aj latenciu senzorov, nie len túto hodnotu.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 3600
+              step: 1
+              unit_of_measurement: s
 
-    interference_timeout:
-      name: Timeout pre interferenčnú zónu
-      description: Čas v sekundách po ktorom sa interferenčná zóna považuje za falošnú detekciu
-      default: 300
-      selector:
-        number:
-          min: 60
-          max: 3600
-          step: 1
-          unit_of_measurement: s
+        pir_confirmation_window:
+          name: PIR potvrdzovacie okno
+          description: >
+            Maximálny vek nepoužitého potvrdenia vstupu od skutočnej PIR aktivácie (OFF→ON).
+            Neobnovuje sa len preto, že PIR ostáva ON, ani sa nepredlžuje za tento vek po OFF.
+            Ovplyvňuje len autorizáciu novej obsadenosti (nie stacionárnu retenciu po potvrdení).
+            Oneskorené FP2 alebo vstup počas už držaného PIR ON môže vyžadovať úpravu tohto okna.
+          default: 10
+          selector:
+            number:
+              min: 1
+              max: 120
+              step: 1
+              unit_of_measurement: s
 
-    allow_time_start:
-      name: Začiatok povoleného intervalu
-      description: Čas začiatku povoleného intervalu (napr. 06:00:00)
-      default: "06:00:00"
-      selector:
-        time: {}
+        pir_retention_seconds:
+          name: PIR retencia pri strate FP2
+          description: >
+            Od poslednej skutočnej PIR aktivácie (OFF→ON): maximálne udržanie už potvrdenej
+            obsadenosti, kým PIR ostáva ON a hlavná zóna FP2 je OFF. Pri PIR=OFF sa retencia
+            neuplatňuje (okamžitý začiatok vacancy countdown spolu so stratou FP2).
+            Neovplyvňuje stacionárnu obsadenosť pri platnej hlavnej zóne FP2.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 300
+              step: 1
+              unit_of_measurement: s
 
-    allow_time_end:
-      name: Koniec povoleného intervalu
-      description: Čas konca povoleného intervalu (napr. 23:30:00)
-      default: "23:30:00"
-      selector:
-        time: {}
+        interference_timeout:
+          name: Timeout interferenčnej zóny
+          description: >
+            Maximálne udržanie / potvrdenie obsadenosti len z interferenčnej zóny od poslednej
+            skutočnej PIR aktivácie. Po vypršaní nasleduje bežný vacancy countdown.
+          default: 10
+          selector:
+            number:
+              min: 1
+              max: 3600
+              step: 1
+              unit_of_measurement: s
 
-trigger:
-  - platform: state
-    entity_id: !input zone1_sensor
-  - platform: state
-    entity_id: !input interference_zone_sensor
-  - platform: state
-    entity_id: !input window_cover
-  - platform: time_pattern
-    seconds: /15
+        sensor_uncertainty_timeout:
+          name: Timeout neistoty senzorov
+          description: >
+            Ak nedostatok spoľahlivých dát bráni rozhodnutiu o obsadenosti, po tomto čase
+            sa spustí vacancy politika. Nezávislé od startup UNVERIFIED recovery timeoutu.
+          default: 600
+          selector:
+            number:
+              min: 30
+              max: 7200
+              step: 30
+              unit_of_measurement: s
 
-variables:
-  zone1_sensor_id: !input zone1_sensor
-  interference_zone_sensor_id: !input interference_zone_sensor
-  pir_sensor_id: !input pir_sensor
-  target_light_id: !input target_light
-  window_cover_id: !input window_cover
-  notification_services: !input notification_services
-  vypinacie_oneskorenie: !input vypinacie_oneskorenie
-  interference_timeout: !input interference_timeout
-  allow_time_start: !input allow_time_start
-  allow_time_end: !input allow_time_end
-  current_time: "{{ now().strftime('%H:%M:%S') }}"
-  is_allowed_time: "{{ current_time >= allow_time_start and current_time <= allow_time_end }}"
-  zone1_detected: "{{ is_state(zone1_sensor_id, 'on') }}"
-  interference_detected: "{{ is_state(interference_zone_sensor_id, 'on') }}"
-  pir_detected: "{{ pir_sensor_id is not none and is_state(pir_sensor_id, 'on') }}"
-  light_is_off: "{{ is_state(target_light_id, 'off') }}"
-  light_is_on: "{{ is_state(target_light_id, 'on') }}"
-  window_is_closed: "{{ (window_cover_id | default('')) == '' or is_state(window_cover_id, 'closed') }}"
-  window_is_open: "{{ (window_cover_id | default('')) != '' and is_state(window_cover_id, 'open') }}"
-  recent_pir_motion_2min: >-
-    {{
-      pir_sensor_id is not none and
-      ((now() - states[pir_sensor_id].last_updated).total_seconds() < 120 and is_state(pir_sensor_id, 'on'))
-    }}
-  pir_idle_long: >-
-    {{
-      pir_sensor_id is not none and
-      ((now() - states[pir_sensor_id].last_updated).total_seconds() > 300 and is_state(pir_sensor_id, 'off'))
-    }}
-  valid_presence: >-
-    {{
-      zone1_detected or
-      (interference_detected and (pir_detected or recent_pir_motion_2min))
-    }}
-  interference_timeout_reached: >-
-    {{
-      not zone1_detected and
-      interference_detected and
-      pir_idle_long
-    }}
+    anti_ghost_section:
+      name: Anti-ghost a watchdog
+      icon: mdi:shield-account-outline
+      collapsed: true
+      description: Obnova po odchode a voliteľný watchdog hlavnej zóny.
+      input:
+        strict_antighost_recovery:
+          name: Prísna anti-ghost obnova
+          description: >
+            Zapnuté (odporúčané) — počas PENDING_VACANCY samotné FP2 nezruší vacancy;
+            potrebný čerstvý PIR. Vypnuté — návrat hlavnej zóny FP2 môže obnoviť obsadenosť
+            (okrem watchdog invalidácie).
+          default: true
+          selector:
+            boolean: {}
 
-condition:
-  - condition: template
-    value_template: "{{ is_allowed_time }}"
+        main_zone_watchdog_enabled:
+          name: Watchdog hlavnej zóny
+          description: >
+            Vyžaduje nakonfigurovaný PIR. Dlhodobá absencia skutočného PIR pri trvalom FP2 ON
+            ukončí obsadenosť. Default vypnutý. Watchdog vacancy sa nedá zrušiť len FP2 ON.
+          default: false
+          selector:
+            boolean: {}
 
-action:
-  - choose:
-      - conditions:
-          - condition: template
-            value_template: "{{ window_cover_id != '' and is_state(window_cover_id, 'closing') and zone1_detected and light_is_off }}"
-        sequence:
-          - service: light.turn_on
-            target:
-              entity_id: "{{ target_light_id }}"
-          - parallel:
-              - service: logbook.log
-                data:
-                  name: "Spoľahlivé osvetlenie"
-                  message: "Svetlo zapnuté - Zóna 1: {{ zone1_detected }}, Roleta: zatvára sa"
-              - repeat:
-                  for_each: "{{ notification_services }}"
-                  sequence:
-                    - service: "{{ repeat.item }}"
-                      data:
-                        title: "Spoľahlivé osvetlenie"
-                        message: "Svetlo zapnuté - Zóna 1: {{ zone1_detected }}, Roleta: zatvára sa"
+        main_zone_watchdog_timeout:
+          name: Timeout watchdogu hlavnej zóny
+          description: Minúty bez skutočného PIR pohybu pred uvoľnením persistentnej hlavnej zóny.
+          default: 60
+          selector:
+            number:
+              min: 5
+              max: 720
+              step: 5
+              unit_of_measurement: min
 
-      - conditions:
-          - condition: template
-            value_template: "{{ valid_presence and light_is_off and window_is_closed }}"
-        sequence:
-          - service: light.turn_on
-            target:
-              entity_id: "{{ target_light_id }}"
-          - parallel:
-              - service: logbook.log
-                data:
-                  name: "Spoľahlivé osvetlenie"
-                  message: >-
-                    Svetlo zapnuté - Zóna 1: {{ zone1_detected }}, Interferencia: {{ interference_detected }}, 
-                    PIR: {{ pir_detected }}, PIR 2min: {{ recent_pir_motion_2min }}, Validná prítomnosť: {{ valid_presence }}
-              - repeat:
-                  for_each: "{{ notification_services }}"
-                  sequence:
-                    - service: "{{ repeat.item }}"
-                      data:
-                        title: "Spoľahlivé osvetlenie"
-                        message: >-
-                          Svetlo zapnuté - Zóna 1: {{ zone1_detected }}, Interferencia: {{ interference_detected }}, 
-                          PIR: {{ pir_detected }}, PIR 2min: {{ recent_pir_motion_2min }}, Validná prítomnosť: {{ valid_presence }}
+    time_section:
+      name: Povolený interval aktivácie
+      icon: mdi:clock-outline
+      collapsed: true
+      description: >
+        Blokuje len automatické ZAPNUTIE. Nesmie blokovať vacancy, sledovanie obsadenosti
+        ani zhasnutie pri otvorení rolety. Rovnaký začiatok a koniec = 24 h (bez obmedzenia).
+      input:
+        allow_time_start:
+          name: Začiatok povoleného intervalu
+          description: Lokálny čas HA. Pre 24 h nastavte rovnako ako koniec (default 00:00:00).
+          default: "00:00:00"
+          selector:
+            time: {}
 
-      - conditions:
-          - condition: template
-            value_template: "{{ window_cover_id != '' and is_state(window_cover_id, 'open') and light_is_on }}"
-        sequence:
-          - delay:
-              seconds: 2
-          - service: light.turn_off
-            target:
-              entity_id: "{{ target_light_id }}"
-          - parallel:
-              - service: logbook.log
-                data:
-                  name: "Spoľahlivé osvetlenie"
-                  message: "Svetlo zhasnuté - Roleta: otvorená"
-              - repeat:
-                  for_each: "{{ notification_services }}"
-                  sequence:
-                    - service: "{{ repeat.item }}"
-                      data:
-                        title: "Spoľahlivé osvetlenie"
-                        message: "Svetlo zhasnuté - Roleta: otvorená"
+        allow_time_end:
+          name: Koniec povoleného intervalu
+          description: Lokálny čas HA. Pre 24 h nastavte rovnako ako začiatok (default 00:00:00).
+          default: "00:00:00"
+          selector:
+            time: {}
 
-      - conditions:
-          - condition: template
-            value_template: "{{ (not valid_presence or interference_timeout_reached) and light_is_on }}"
-        sequence:
-          - wait_template: "{{ valid_presence and not interference_timeout_reached }}"
-            timeout: "{{ vypinacie_oneskorenie }}"
-            continue_on_timeout: true
-          - if:
-              - condition: template
-                value_template: "{{ not valid_presence or interference_timeout_reached }}"
-            then:
-              - service: light.turn_off
-                target:
-                  entity_id: "{{ target_light_id }}"
-              - parallel:
-                  - service: logbook.log
-                    data:
-                      name: "Spoľahlivé osvetlenie"
-                      message: >-
-                        Svetlo zhasnuté - Zóna 1: {{ zone1_detected }}, PIR idle: {{ pir_idle_long }}, 
-                        {{ 'timeout interferenčnej zóny' if interference_timeout_reached else 'žiadna validná prítomnosť' }}
-                  - repeat:
-                      for_each: "{{ notification_services }}"
-                      sequence:
-                        - service: "{{ repeat.item }}"
-                          data:
-                            title: "Spoľahlivé osvetlenie"
-                            message: >-
-                              Svetlo zhasnuté - Zóna 1: {{ zone1_detected }}, PIR idle: {{ pir_idle_long }}, 
-                              {{ 'timeout interferenčnej zóny' if interference_timeout_reached else 'žiadna validná prítomnosť' }}
+    advanced_section:
+      name: Manuálne ovládanie a diagnostika
+      icon: mdi:tune-variant
+      collapsed: true
+      input:
+        manual_override_enabled:
+          name: Manuálny override
+          description: >
+            Default vypnutý — automatizácia je autoritatívna. Zapnuté — manuálne OFF počas
+            obsadenosti potlačí opätovné zapnutie do konca session.
+          default: false
+          selector:
+            boolean: {}
 
-    default:
-      - parallel:
-          - service: logbook.log
-            data:
-              name: "Spoľahlivé osvetlenie"
-              message: "Žiadna podmienka nebola splnená – žiadna akcia nebola vykonaná."
-          - repeat:
-              for_each: "{{ notification_services }}"
-              sequence:
-                - service: "{{ repeat.item }}"
+        debug_mode:
+          name: Debug režim
+          description: Podrobné diagnostické udalosti (zamietnuté ghosty, prechody stavov, deadline).
+          default: false
+          selector:
+            boolean: {}
+
+# Bootstrap only — aktívny controller sleduje zmeny cez wait_template (nie state trigger s templated entity_id).
+triggers:
+  - trigger: homeassistant
+    event: start
+    id: bootstrap
+  - trigger: time_pattern
+    seconds: "/15"
+    id: bootstrap
+
+conditions: []
+
+actions:
+  - alias: "Načítanie konfigurácie"
+    variables:
+      zone1_sensor_id: !input zone1_sensor
+      interference_zone_sensor_id: !input interference_zone_sensor
+      pir_sensor_id: !input pir_sensor
+      target_light_id: !input target_light
+      window_cover_id: !input window_cover
+      notification_services: !input notification_services
+      vypinacie_oneskorenie: !input vypinacie_oneskorenie
+      pir_confirmation_window: !input pir_confirmation_window
+      pir_retention_seconds: !input pir_retention_seconds
+      interference_timeout: !input interference_timeout
+      sensor_uncertainty_timeout: !input sensor_uncertainty_timeout
+      strict_antighost_recovery: !input strict_antighost_recovery
+      main_zone_watchdog_enabled: !input main_zone_watchdog_enabled
+      main_zone_watchdog_timeout: !input main_zone_watchdog_timeout
+      allow_time_start: !input allow_time_start
+      allow_time_end: !input allow_time_end
+      manual_override_enabled: !input manual_override_enabled
+      debug_mode: !input debug_mode
+      interference_configured: "{{ interference_zone_sensor_id not in [none, '', []] }}"
+      pir_configured: "{{ pir_sensor_id not in [none, '', []] }}"
+      cover_configured: "{{ window_cover_id not in [none, '', []] }}"
+      log_name: "Autonómne osvetlenie"
+      cmd_ack_seconds: 8
+      cmd_retry_seconds: 5
+
+  - alias: "Inicializácia runtime stavu"
+    variables:
+      occ_state: "VACANT"
+      pir_seen_on: false
+      pir_confirm_until: 0
+      pir_confirm_consumed: false
+      last_pir_motion_ts: 0
+      vacancy_pir_until: 0
+      vacancy_deadline: 0
+      interference_deadline: 0
+      watchdog_deadline: 0
+      recovery_deadline: 0
+      uncertainty_deadline: 0
+      pending_light_off_deadline: 0
+      pending_cmd: ""
+      pending_ack_until: 0
+      pending_cmd_reason: ""
+      obsolete_cmd: ""
+      obsolete_until: 0
+      last_cmd_attempt_ts: 0
+      last_cmd_dir: ""
+      pir_confirm_origin: ""
+      auth_until: 0
+      cover_off_priority: false
+      invalidation_reason: ""
+      manual_suppress: false
+      prev_z1: ""
+      prev_iz: ""
+      prev_pir: ""
+      prev_cover: ""
+      prev_light: ""
+      initialized: false
+      last_diag_occ: ""
+      last_diag_light: ""
+      last_diag_dbg: ""
+      controller_alive: true
+      desired_light: ""
+      action_reason: ""
+      diag_occ: ""
+      diag_light: ""
+      diag_light_reason: ""
+      diag_debug: ""
+      reject_ghost: false
+      wait_timeout: 1
+      dispatch_light: ""
+
+  - alias: "Diagnostika — štart controllera"
+    continue_on_error: true
+    action: logbook.log
+    data:
+      name: "{{ log_name }}"
+      message: >-
+        Controller inicializovaný (PIR={{ pir_configured }}, roleta={{ cover_configured }},
+        interference={{ interference_configured }}, strict={{ strict_antighost_recovery }}).
+        Runtime stav neprežije reload/reštart. wait_template snapshot nemusí zachytiť každý medzikrok.
+      entity_id: "{{ target_light_id }}"
+
+  - alias: "Controller slučka"
+    repeat:
+      while:
+        - condition: template
+          value_template: "{{ controller_alive | bool }}"
+      sequence:
+        - alias: "Vyhodnotenie cyklu"
+          variables:
+            eval: >-
+              {% set now_ts = now().timestamp() %}
+              {% set pir_cfg = pir_configured | bool %}
+              {% set iz_cfg = interference_configured | bool %}
+              {% set cover_cfg = cover_configured | bool %}
+              {% set strict = strict_antighost_recovery | bool %}
+              {% set wd_en = (main_zone_watchdog_enabled | bool) and pir_cfg %}
+              {% set manual_en = manual_override_enabled | bool %}
+              {% set vac_delay = vypinacie_oneskorenie | float(5) %}
+              {% set pir_win = pir_confirmation_window | float(10) %}
+              {% set pir_ret = pir_retention_seconds | float(5) %}
+              {% set iz_to = interference_timeout | float(10) %}
+              {% set unc_to = sensor_uncertainty_timeout | float(600) %}
+              {% set wd_to = (main_zone_watchdog_timeout | float(60)) * 60 %}
+              {% set ack_s = cmd_ack_seconds | float(8) %}
+              {% set retry_s = cmd_retry_seconds | float(5) %}
+
+              {% set z1_raw = states(zone1_sensor_id) %}
+              {% set z1_ok = z1_raw in ['on', 'off'] %}
+              {% set z1_on = z1_raw == 'on' %}
+              {% set iz_raw = states(interference_zone_sensor_id) if iz_cfg else 'off' %}
+              {% set iz_ok = (not iz_cfg) or iz_raw in ['on', 'off'] %}
+              {% set iz_on = iz_cfg and iz_raw == 'on' %}
+              {% set pir_raw = states(pir_sensor_id) if pir_cfg else 'none' %}
+              {% set pir_ok = (not pir_cfg) or pir_raw in ['on', 'off'] %}
+              {% set pir_on = pir_cfg and pir_raw == 'on' %}
+              {% set light_raw = states(target_light_id) %}
+              {% set light_ok = light_raw in ['on', 'off'] %}
+              {% set light_on = light_raw == 'on' %}
+              {% set cover_raw = states(window_cover_id) if cover_cfg else 'none' %}
+              {% set cover_ok = (not cover_cfg) or cover_raw not in ['unknown', 'unavailable', 'none', ''] %}
+              {% set cover_opening = cover_cfg and cover_raw == 'opening' %}
+              {% set cover_closing = cover_cfg and cover_raw == 'closing' %}
+              {% set cover_open = cover_cfg and cover_raw == 'open' %}
+              {% set cover_closed = (not cover_cfg) or cover_raw == 'closed' %}
+
+              {% set t_start = allow_time_start %}
+              {% set t_end = allow_time_end %}
+              {% set t_now = now().strftime('%H:%M:%S') %}
+              {% set time_allowed = (t_start == t_end)
+                  or (t_start < t_end and t_now >= t_start and t_now <= t_end)
+                  or (t_start > t_end and (t_now >= t_start or t_now <= t_end)) %}
+
+              {% set light_changed = prev_light != '' and prev_light != light_raw %}
+              {% set pir_rose = pir_cfg and pir_ok and prev_pir == 'off' and pir_raw == 'on' %}
+              {% set pir_fell = pir_cfg and pir_ok and prev_pir == 'on' and pir_raw == 'off' %}
+              {% set pir_became_invalid = pir_cfg and (not pir_ok) and prev_pir in ['on', 'off'] %}
+              {% set pir_recovered_to_off = pir_cfg and pir_ok and prev_pir not in ['on', 'off', ''] and pir_raw == 'off' %}
+              {% set pir_recovered_to_on = pir_cfg and pir_ok and prev_pir not in ['on', 'off', ''] and pir_raw == 'on' %}
+
+              {% set ns = namespace(
+                occ_state=occ_state,
+                pir_seen_on=pir_seen_on | bool,
+                pir_confirm_until=pir_confirm_until | float(0),
+                pir_confirm_consumed=pir_confirm_consumed | bool,
+                last_pir_motion_ts=last_pir_motion_ts | float(0),
+                vacancy_pir_until=vacancy_pir_until | float(0),
+                vacancy_deadline=vacancy_deadline | float(0),
+                interference_deadline=interference_deadline | float(0),
+                watchdog_deadline=watchdog_deadline | float(0),
+                recovery_deadline=recovery_deadline | float(0),
+                uncertainty_deadline=uncertainty_deadline | float(0),
+                pending_light_off_deadline=pending_light_off_deadline | float(0),
+                pending_cmd=pending_cmd | default(''),
+                pending_ack_until=pending_ack_until | float(0),
+                pending_cmd_reason=pending_cmd_reason | default(''),
+                obsolete_cmd=obsolete_cmd | default(''),
+                obsolete_until=obsolete_until | float(0),
+                last_cmd_attempt_ts=last_cmd_attempt_ts | float(0),
+                last_cmd_dir=last_cmd_dir | default(''),
+                pir_confirm_origin=pir_confirm_origin | default(''),
+                auth_until=0,
+                cover_off_priority=false,
+                invalidation_reason=invalidation_reason,
+                manual_suppress=manual_suppress | bool,
+                initialized=initialized | bool,
+                desired='',
+                reason='',
+                diag_occ='',
+                diag_light='',
+                diag_light_reason='',
+                diag_debug='',
+                reject_ghost=false,
+                dispatch='',
+                cycle_pir_rose=false,
+                entered_vacancy_this_cycle=false,
+                obsolete_effect='',
+                defer_irreversible=false
+              ) %}
+
+              {# Occupancy-sensor freshness for irreversible commits (Z1 + PIR + IZ when used) #}
+              {% set fres = namespace(ok=true) %}
+
+              {# --- Genuine PIR motion (OFF→ON); provenance before occupancy transitions --- #}
+              {% if pir_rose %}
+                {% set ns.pir_seen_on = true %}
+                {% set ns.pir_confirm_until = 0 %}
+                {% set ns.pir_confirm_consumed = false %}
+                {% set ns.last_pir_motion_ts = now_ts %}
+                {% set ns.cycle_pir_rose = true %}
+                {% if ns.occ_state == 'PENDING_VACANCY' %}
+                  {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                  {% set ns.pir_confirm_origin = 'vacancy' %}
+                {% elif ns.occ_state in ['VACANT', 'PENDING_CONFIRMATION', 'UNVERIFIED'] %}
+                  {# UNVERIFIED is not a confirmed session — fresh motion is entry evidence #}
+                  {% set ns.pir_confirm_origin = 'entry' %}
+                {% else %}
+                  {% set ns.pir_confirm_origin = 'session' %}
+                {% endif %}
+                {% if wd_en and ns.occ_state in ['OCCUPIED', 'PENDING_VACANCY', 'UNVERIFIED'] %}
+                  {% set ns.watchdog_deadline = now_ts + wd_to %}
+                {% endif %}
+              {% elif pir_fell %}
+                {% if ns.pir_seen_on and not ns.pir_confirm_consumed and ns.last_pir_motion_ts > 0 %}
+                  {% set ns.pir_confirm_until = [now_ts + pir_win, ns.last_pir_motion_ts + pir_win] | min %}
+                {% endif %}
+              {% elif pir_became_invalid %}
+                {% set ns.pir_seen_on = false %}
+                {% set ns.pir_confirm_until = 0 %}
+                {% set ns.vacancy_pir_until = 0 %}
+                {% set ns.last_pir_motion_ts = 0 %}
+                {% set ns.pir_confirm_origin = '' %}
+                {% set ns.watchdog_deadline = 0 %}
+              {% elif pir_recovered_to_off or pir_recovered_to_on %}
+                {% set ns.pir_seen_on = false %}
+                {% set ns.pir_confirm_until = 0 %}
+                {% set ns.vacancy_pir_until = 0 %}
+                {% set ns.pir_confirm_origin = '' %}
+                {% set ns.watchdog_deadline = 0 %}
+                {% set ns.diag_debug = 'pir_recovery_no_motion' %}
+              {% endif %}
+
+              {% if ns.pir_confirm_until > 0 and now_ts >= ns.pir_confirm_until %}
+                {% set ns.pir_confirm_until = 0 %}
+              {% endif %}
+              {% if ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) > pir_win %}
+                {% set ns.pir_confirm_until = 0 %}
+              {% endif %}
+              {% if ns.vacancy_pir_until > 0 and now_ts >= ns.vacancy_pir_until %}
+                {% set ns.vacancy_pir_until = 0 %}
+              {% endif %}
+              {% if ns.interference_deadline > 0 and now_ts >= ns.interference_deadline %}
+                {% set ns.interference_deadline = 0 %}
+                {% if ns.occ_state == 'OCCUPIED' and iz_on and not z1_on and ns.diag_occ == '' %}
+                  {% set ns.diag_occ = 'interference_timeout' %}
+                {% endif %}
+              {% endif %}
+
+              {# Entry confirm: absolute max age from OFF→ON; not renewed by held ON #}
+              {% set confirm_age_ok = ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) <= pir_win %}
+              {% set pir_confirm_live = pir_cfg and pir_ok and not ns.pir_confirm_consumed and confirm_age_ok
+                  and ns.pir_confirm_origin in ['entry', 'vacancy']
+                  and ((pir_on and ns.pir_seen_on) or (ns.pir_confirm_until > now_ts)) %}
+              {% set pir_motion_age_ok = pir_cfg and ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) <= pir_ret %}
+              {% set pir_retention_active = pir_cfg and pir_ok and pir_on and pir_motion_age_ok %}
+              {% set iz_motion_age_ok = pir_cfg and ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) <= iz_to %}
+              {% set main_retain = z1_ok and z1_on %}
+              {% set interference_retain = pir_cfg and iz_on and iz_ok and not z1_on and iz_motion_age_ok %}
+              {% set iz_confirm_ok = pir_cfg and iz_on and iz_ok and pir_confirm_live and iz_motion_age_ok %}
+              {% set main_confirm_ok = main_retain and (pir_confirm_live if pir_cfg else true) %}
+              {% set fp2_confirm_ok = (main_confirm_ok if pir_cfg else main_retain) or iz_confirm_ok %}
+              {% set any_fp2 = main_retain or (pir_cfg and iz_ok and iz_on) %}
+              {% set trustworthy_retain = main_retain or interference_retain or pir_retention_active %}
+
+              {% set fl = namespace(retain=false, decision_blocked=false, activate_ok=false) %}
+
+              {# Sensor uncertainty: trustworthy retain wins; IZ unavailable alone never delays vacancy #}
+              {% if ns.occ_state == 'OCCUPIED' %}
+                {% if trustworthy_retain %}
+                  {% set fl.decision_blocked = false %}
+                {% elif (not z1_ok) or (pir_cfg and not pir_ok) %}
+                  {% set fl.decision_blocked = true %}
+                {% endif %}
+              {% elif ns.occ_state in ['PENDING_CONFIRMATION', 'PENDING_VACANCY', 'UNVERIFIED'] %}
+                {% set fl.decision_blocked = (not z1_ok) and ((not pir_cfg) or (not pir_ok)) %}
+              {% endif %}
+
+              {% if fl.decision_blocked %}
+                {% if ns.uncertainty_deadline <= 0 %}
+                  {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                {% endif %}
+              {% else %}
+                {% set ns.uncertainty_deadline = 0 %}
+              {% endif %}
+
+              {% if not ns.initialized %}
+                {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
+                    and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
+                    and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
+                {% if not fres.ok %}
+                  {# Stale init snapshot: defer without claiming initialized or inventing motion #}
+                  {% set ns.defer_irreversible = true %}
+                  {% set ns.diag_occ = 'init_stale_defer' %}
+                {% else %}
+                  {% set ns.initialized = true %}
+                  {% set ns.diag_occ = 'init' %}
+                  {% if not pir_cfg %}
+                    {% if main_retain %}
+                      {% set ns.occ_state = 'OCCUPIED' %}
+                    {% elif light_on and not z1_ok %}
+                      {% set ns.occ_state = 'UNVERIFIED' %}
+                      {% set ns.recovery_deadline = now_ts + unc_to %}
+                      {% set ns.diag_occ = 'init_unverified_unavailable' %}
+                    {% else %}
+                      {% set ns.occ_state = 'VACANT' %}
+                    {% endif %}
+                  {% elif light_on and ((not z1_ok) or (not pir_ok)) %}
+                    {% set ns.occ_state = 'UNVERIFIED' %}
+                    {% set ns.recovery_deadline = now_ts + unc_to %}
+                    {% set ns.diag_occ = 'init_unverified_unavailable' %}
+                  {% elif pir_ok and pir_on and main_retain %}
+                    {# Startup both-ON exception (observed snapshot, not reconstructed OFF→ON) #}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.pir_seen_on = true %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.last_pir_motion_ts = now_ts %}
+                    {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                    {% set ns.diag_occ = 'init_occupied_both_on' %}
+                  {% elif light_on and main_retain %}
+                    {% set ns.occ_state = 'UNVERIFIED' %}
+                    {% set ns.recovery_deadline = now_ts + unc_to %}
+                    {% set ns.diag_occ = 'init_unverified' %}
+                  {% elif fp2_confirm_ok %}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.pir_confirm_until = 0 %}
+                    {% set ns.diag_occ = 'occupied' %}
+                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
+                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
+                    {% elif wd_en %}
+                      {% set ns.watchdog_deadline = now_ts + wd_to %}
+                    {% endif %}
+                  {% elif main_retain or (pir_cfg and iz_on) or pir_confirm_live %}
+                    {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
+                  {% else %}
+                    {% set ns.occ_state = 'VACANT' %}
+                  {% endif %}
+                {% endif %}
+
+              {% else %}
+                {# Watchdog: expire only with trustworthy PIR OFF inactivity (not unavailable / not still ON) #}
+                {% if wd_en and ns.watchdog_deadline > 0 and now_ts >= ns.watchdog_deadline and ns.occ_state == 'OCCUPIED' %}
+                  {% if pir_ok and not pir_on %}
+                    {% set ns.occ_state = 'PENDING_VACANCY' %}
+                    {% set ns.entered_vacancy_this_cycle = true %}
+                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                    {% if ns.cycle_pir_rose %}
+                      {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                      {% set ns.pir_confirm_origin = 'vacancy' %}
+                    {% else %}
+                      {% set ns.vacancy_pir_until = 0 %}
+                    {% endif %}
+                    {% set ns.watchdog_deadline = 0 %}
+                    {% set ns.invalidation_reason = 'watchdog' %}
+                    {% set ns.diag_occ = 'watchdog_expired' %}
+                  {% endif %}
+                {% endif %}
+
+                {% if ns.uncertainty_deadline > 0 and now_ts >= ns.uncertainty_deadline %}
+                  {% if ns.occ_state == 'OCCUPIED' and fl.decision_blocked %}
+                    {% set ns.occ_state = 'PENDING_VACANCY' %}
+                    {% set ns.entered_vacancy_this_cycle = true %}
+                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                    {% if ns.cycle_pir_rose %}
+                      {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                      {% set ns.pir_confirm_origin = 'vacancy' %}
+                    {% else %}
+                      {% set ns.vacancy_pir_until = 0 %}
+                    {% endif %}
+                    {% set ns.invalidation_reason = 'uncertainty' %}
+                    {% set ns.diag_occ = 'uncertainty_timeout' %}
+                  {% endif %}
+                  {% set ns.uncertainty_deadline = 0 %}
+                {% endif %}
+
+                {# UNVERIFIED recovery expiry: dual-sensor confirm required; FP2 alone cannot bypass #}
+                {% if ns.occ_state == 'UNVERIFIED' and ns.recovery_deadline > 0 and now_ts >= ns.recovery_deadline %}
+                  {% if not fp2_confirm_ok %}
+                    {% set ns.occ_state = 'PENDING_VACANCY' %}
+                    {% set ns.entered_vacancy_this_cycle = true %}
+                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                    {% if ns.cycle_pir_rose %}
+                      {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                      {% set ns.pir_confirm_origin = 'vacancy' %}
+                    {% else %}
+                      {% set ns.vacancy_pir_until = 0 %}
+                    {% endif %}
+                    {% set ns.recovery_deadline = 0 %}
+                    {% set ns.invalidation_reason = 'recovery' %}
+                    {% set ns.diag_occ = 'recovery_timeout' %}
+                  {% endif %}
+                {% endif %}
+
+                {% if ns.occ_state == 'VACANT' %}
+                  {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
+                      and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
+                      and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
+                  {% if not pir_cfg %}
+                    {% if main_retain and fres.ok %}
+                      {% set ns.occ_state = 'OCCUPIED' %}
+                      {% set ns.invalidation_reason = '' %}
+                      {% set ns.diag_occ = 'occupied' %}
+                    {% elif main_retain %}
+                      {% set ns.defer_irreversible = true %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok and fres.ok %}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.pir_confirm_until = 0 %}
+                    {% set ns.pir_confirm_origin = '' %}
+                    {% set ns.vacancy_deadline = 0 %}
+                    {% set ns.invalidation_reason = '' %}
+                    {% set ns.diag_occ = 'occupied' %}
+                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
+                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
+                    {% elif wd_en %}
+                      {% set ns.watchdog_deadline = now_ts + wd_to %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok %}
+                    {% set ns.defer_irreversible = true %}
+                  {% elif main_retain or iz_on %}
+                    {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
+                    {% set ns.reject_ghost = true %}
+                    {% set ns.diag_debug = 'ghost_fp2_no_pir' %}
+                  {% elif pir_confirm_live %}
+                    {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
+                    {% set ns.diag_debug = 'pir_without_fp2' %}
+                  {% endif %}
+
+                {% elif ns.occ_state == 'PENDING_CONFIRMATION' %}
+                  {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
+                      and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
+                      and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
+                  {% if not pir_cfg %}
+                    {% if main_retain and fres.ok %}
+                      {% set ns.occ_state = 'OCCUPIED' %}
+                      {% set ns.pending_light_off_deadline = 0 %}
+                      {% set ns.diag_occ = 'occupied' %}
+                    {% elif main_retain %}
+                      {% set ns.defer_irreversible = true %}
+                    {% elif not main_retain %}
+                      {% set ns.occ_state = 'VACANT' %}
+                      {% set ns.pending_light_off_deadline = 0 %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok and fres.ok %}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.pir_confirm_until = 0 %}
+                    {% set ns.pir_confirm_origin = '' %}
+                    {% set ns.pending_light_off_deadline = 0 %}
+                    {% set ns.invalidation_reason = '' %}
+                    {% set ns.diag_occ = 'occupied' %}
+                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
+                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
+                    {% elif wd_en %}
+                      {% set ns.watchdog_deadline = now_ts + wd_to %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok %}
+                    {% set ns.defer_irreversible = true %}
+                  {% elif not any_fp2 and not pir_confirm_live %}
+                    {% set ns.occ_state = 'VACANT' %}
+                    {% set ns.pending_light_off_deadline = 0 %}
+                    {% set ns.diag_debug = 'pending_cleared' %}
+                  {% endif %}
+
+                {% elif ns.occ_state == 'OCCUPIED' %}
+                  {% if not pir_cfg %}
+                    {% set fl.retain = main_retain %}
+                  {% else %}
+                    {% set fl.retain = main_retain or interference_retain or pir_retention_active %}
+                  {% endif %}
+                  {% if fl.decision_blocked and trustworthy_retain %}
+                    {% set fl.retain = true %}
+                  {% endif %}
+                  {% if not fl.retain and not fl.decision_blocked %}
+                    {% set ns.occ_state = 'PENDING_VACANCY' %}
+                    {% set ns.entered_vacancy_this_cycle = true %}
+                    {% if ns.vacancy_deadline <= 0 %}
+                      {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                    {% endif %}
+                    {# Same-cycle genuine PIR → vacancy-origin evidence; else clear stale session auth #}
+                    {% if ns.cycle_pir_rose %}
+                      {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                      {% set ns.pir_confirm_origin = 'vacancy' %}
+                    {% else %}
+                      {% set ns.vacancy_pir_until = 0 %}
+                    {% endif %}
+                    {% if ns.invalidation_reason == '' %}
+                      {% set ns.invalidation_reason = 'vacancy' %}
+                    {% endif %}
+                    {% set ns.diag_debug = 'vacancy_started' %}
+                  {% elif iz_on and not main_retain and interference_retain %}
+                    {% set ns.interference_deadline = ns.last_pir_motion_ts + iz_to %}
+                  {% else %}
+                    {% set ns.interference_deadline = 0 %}
+                  {% endif %}
+
+                {% elif ns.occ_state == 'UNVERIFIED' %}
+                  {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
+                      and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
+                      and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
+                  {% if not pir_cfg %}
+                    {% if main_retain and fres.ok %}
+                      {% set ns.occ_state = 'OCCUPIED' %}
+                      {% set ns.recovery_deadline = 0 %}
+                      {% set ns.diag_occ = 'occupied' %}
+                    {% elif main_retain %}
+                      {% set ns.defer_irreversible = true %}
+                    {% elif not main_retain and z1_ok %}
+                      {% set ns.occ_state = 'PENDING_VACANCY' %}
+                      {% set ns.entered_vacancy_this_cycle = true %}
+                      {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                      {% if ns.cycle_pir_rose %}
+                        {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                        {% set ns.pir_confirm_origin = 'vacancy' %}
+                      {% else %}
+                        {% set ns.vacancy_pir_until = 0 %}
+                      {% endif %}
+                      {% set ns.recovery_deadline = 0 %}
+                      {% set ns.invalidation_reason = 'recovery' %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok and fres.ok %}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.pir_confirm_until = 0 %}
+                    {% set ns.pir_confirm_origin = '' %}
+                    {% set ns.vacancy_pir_until = 0 %}
+                    {% set ns.recovery_deadline = 0 %}
+                    {% set ns.diag_occ = 'occupied' %}
+                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
+                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
+                    {% elif wd_en %}
+                      {% set ns.watchdog_deadline = now_ts + wd_to %}
+                    {% endif %}
+                  {% elif fp2_confirm_ok %}
+                    {% set ns.defer_irreversible = true %}
+                  {% elif z1_ok and not main_retain and pir_ok and not pir_on %}
+                    {% set ns.occ_state = 'PENDING_VACANCY' %}
+                    {% set ns.entered_vacancy_this_cycle = true %}
+                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
+                    {% set ns.vacancy_pir_until = 0 %}
+                    {% set ns.recovery_deadline = 0 %}
+                    {% set ns.invalidation_reason = 'recovery' %}
+                    {% set ns.diag_debug = 'unverified_to_vacancy' %}
+                  {% endif %}
+                {% endif %}
+
+                {# PENDING_VACANCY always evaluated after OCCUPIED/UNVERIFIED so vac_delay=0 can complete same cycle #}
+                {% if ns.occ_state == 'PENDING_VACANCY' %}
+                  {% if ns.entered_vacancy_this_cycle and ns.cycle_pir_rose %}
+                    {% set ns.vacancy_pir_until = now_ts + pir_win %}
+                    {% set ns.pir_confirm_origin = 'vacancy' %}
+                  {% elif ns.entered_vacancy_this_cycle
+                      and ns.pir_confirm_origin == 'entry'
+                      and (not ns.pir_confirm_consumed)
+                      and confirm_age_ok
+                      and ns.last_pir_motion_ts > 0
+                      and pir_ok %}
+                    {# Transfer unconsumed entry evidence into recovery auth; preserve absolute lifetime #}
+                    {% set ns.vacancy_pir_until = ns.last_pir_motion_ts + pir_win %}
+                    {% set ns.pir_confirm_origin = 'vacancy' %}
+                  {% endif %}
+                  {% set vacancy_pir_fresh = ns.vacancy_pir_until > now_ts %}
+                  {% set protected_inv = ns.invalidation_reason in ['watchdog', 'recovery'] %}
+                  {% set rc = namespace(ok=false) %}
+                  {% if not pir_cfg %}
+                    {% set rc.ok = main_retain and (not protected_inv) %}
+                  {% elif protected_inv %}
+                    {% set rc.ok = (main_retain or iz_confirm_ok) and vacancy_pir_fresh %}
+                  {% elif strict %}
+                    {% set rc.ok = (main_retain or iz_confirm_ok) and vacancy_pir_fresh %}
+                  {% else %}
+                    {% set rc.ok = main_retain
+                        or (vacancy_pir_fresh and (iz_confirm_ok or pir_retention_active)) %}
+                  {% endif %}
+                  {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
+                      and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
+                      and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
+
+                  {% if rc.ok and fres.ok %}
+                    {% set ns.occ_state = 'OCCUPIED' %}
+                    {% set ns.vacancy_deadline = 0 %}
+                    {% set ns.vacancy_pir_until = 0 %}
+                    {% set ns.pir_confirm_consumed = true %}
+                    {% set ns.pir_confirm_until = 0 %}
+                    {% set ns.pir_confirm_origin = '' %}
+                    {% set ns.invalidation_reason = '' %}
+                    {% set ns.diag_occ = 'occupied' %}
+                    {% set ns.diag_debug = 'vacancy_recovered' %}
+                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
+                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
+                    {% elif wd_en and ns.cycle_pir_rose %}
+                      {% set ns.watchdog_deadline = now_ts + wd_to %}
+                    {% endif %}
+                  {% elif rc.ok %}
+                    {% set ns.defer_irreversible = true %}
+                    {% set ns.diag_debug = (ns.diag_debug ~ '|stale_defer_recover')|trim('|') %}
+                  {% else %}
+                    {% if ns.cycle_pir_rose and not main_retain and not (pir_cfg and iz_on) %}
+                      {% set ns.vacancy_deadline = [ns.vacancy_deadline, now_ts + pir_ret] | max %}
+                      {% set ns.diag_debug = 'pir_only_vacancy_hold' %}
+                    {% endif %}
+                    {% if main_retain and (strict or protected_inv) and not vacancy_pir_fresh %}
+                      {% set ns.reject_ghost = true %}
+                      {% set ns.diag_debug = 'ghost_during_vacancy' %}
+                    {% endif %}
+                    {% if ns.vacancy_deadline > 0 and now_ts >= ns.vacancy_deadline %}
+                      {% if not fres.ok %}
+                        {% set ns.defer_irreversible = true %}
+                        {% set ns.diag_debug = (ns.diag_debug ~ '|stale_defer_vacancy')|trim('|') %}
+                      {% else %}
+                        {% set ns.occ_state = 'VACANT' %}
+                        {% set ns.vacancy_deadline = 0 %}
+                        {% if ns.pir_confirm_origin == 'vacancy' and not ns.pir_confirm_consumed and confirm_age_ok %}
+                          {% set ns.pir_confirm_origin = 'entry' %}
+                        {% else %}
+                          {% set ns.pir_confirm_until = 0 %}
+                          {% set ns.pir_seen_on = false %}
+                          {% set ns.pir_confirm_consumed = true %}
+                          {% set ns.pir_confirm_origin = '' %}
+                        {% endif %}
+                        {% set ns.vacancy_pir_until = 0 %}
+                        {% set ns.manual_suppress = false %}
+                        {% set ns.watchdog_deadline = 0 %}
+                        {% set ns.interference_deadline = 0 %}
+                        {% set ns.pending_light_off_deadline = 0 %}
+                        {% set ns.invalidation_reason = '' %}
+                        {% set ns.diag_occ = 'vacant' %}
+                        {% set ns.desired = 'off' %}
+                        {% set ns.reason = 'vacancy' %}
+                      {% endif %}
+                    {% endif %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+
+              {# Unconfirmed-light OFF for all PENDING_CONFIRMATION entry paths (incl. vac_delay=0) #}
+              {% if ns.occ_state == 'PENDING_CONFIRMATION' and light_on %}
+                {% if ns.pending_light_off_deadline <= 0 %}
+                  {% set ns.pending_light_off_deadline = now_ts + vac_delay %}
+                {% endif %}
+                {% if now_ts >= ns.pending_light_off_deadline %}
+                  {% set ns.desired = 'off' %}
+                  {% set ns.reason = 'unconfirmed_light' %}
+                  {% set ns.diag_light = 'light_off_unconfirmed' %}
+                {% endif %}
+              {% elif not light_on %}
+                {% set ns.pending_light_off_deadline = 0 %}
+              {% endif %}
+
+              {# --- Live freshness snapshot --- #}
+              {% set live_z1 = states(zone1_sensor_id) %}
+              {% set live_pir = states(pir_sensor_id) if pir_cfg else pir_raw %}
+              {% set live_cover = states(window_cover_id) if cover_cfg else cover_raw %}
+              {% set live_light = states(target_light_id) %}
+              {% set live_iz = states(interference_zone_sensor_id) if iz_cfg else iz_raw %}
+              {% set live_cover_off = cover_cfg and live_cover in ['open', 'opening'] %}
+              {% set live_cover_allows = (not cover_cfg) or live_cover in ['closed', 'closing'] %}
+              {% set live_cover_ok = (not cover_cfg) or live_cover not in ['unknown', 'unavailable', ''] %}
+              {% set live_light_ok = live_light not in ['unknown', 'unavailable', ''] %}
+              {% set live_light_on = live_light == 'on' %}
+              {% set t_now_live = now().strftime('%H:%M:%S') %}
+              {% set time_allowed_live = (t_start == t_end)
+                  or (t_start < t_end and t_now_live >= t_start and t_now_live <= t_end)
+                  or (t_start > t_end and (t_now_live >= t_start or t_now_live <= t_end)) %}
+              {% set snap_stale = (live_z1 != z1_raw) or (live_pir != pir_raw) or (live_cover != cover_raw)
+                  or (live_light != light_raw) or (live_iz != iz_raw) or (time_allowed_live != time_allowed)
+                  or ns.defer_irreversible %}
+              {% set light_from_known = prev_light in ['on', 'off'] %}
+
+              {# --- 1) Expire pending/obsolete BEFORE light-transition attribution --- #}
+              {% if ns.pending_cmd != '' and ns.pending_ack_until > 0 and now_ts >= ns.pending_ack_until %}
+                {% set ns.diag_debug = (ns.diag_debug ~ '|ack_expired_' ~ ns.pending_cmd)|trim('|') %}
+                {% set ns.pending_cmd = '' %}
+                {% set ns.pending_ack_until = 0 %}
+                {% set ns.pending_cmd_reason = '' %}
+              {% endif %}
+              {% if ns.obsolete_cmd != '' and ns.obsolete_until > 0 and now_ts >= ns.obsolete_until %}
+                {% set ns.obsolete_cmd = '' %}
+                {% set ns.obsolete_until = 0 %}
+                {% set ns.diag_debug = (ns.diag_debug ~ '|obsolete_expired')|trim('|') %}
+              {% endif %}
+
+              {# --- 2) Ack / manual classification (only live pending/obsolete metadata) --- #}
+              {% if light_changed and light_ok %}
+                {% if ns.pending_cmd != '' and light_raw == ns.pending_cmd %}
+                  {% set ns.diag_light = 'light_ack_' ~ light_raw %}
+                  {% set ns.diag_light_reason = ns.pending_cmd_reason %}
+                  {% set ns.pending_cmd = '' %}
+                  {% set ns.pending_ack_until = 0 %}
+                  {% set ns.pending_cmd_reason = '' %}
+                  {% if ns.obsolete_cmd == light_raw %}
+                    {% set ns.obsolete_cmd = '' %}
+                    {% set ns.obsolete_until = 0 %}
+                  {% endif %}
+                {% elif ns.obsolete_cmd != '' and light_raw == ns.obsolete_cmd %}
+                  {% set ns.obsolete_effect = light_raw %}
+                  {% set ns.obsolete_cmd = '' %}
+                  {% set ns.obsolete_until = 0 %}
+                  {% set ns.diag_debug = (ns.diag_debug ~ '|obsolete_' ~ light_raw ~ '_effect')|trim('|') %}
+                {% elif ns.pending_cmd != '' and light_raw != ns.pending_cmd %}
+                  {# Only pending/obsolete OFF can explain an OFF transition #}
+                  {% if manual_en and light_raw == 'off' and ns.occ_state == 'OCCUPIED'
+                      and light_from_known
+                      and ns.pending_cmd != 'off' and ns.obsolete_cmd != 'off' %}
+                    {% set ns.manual_suppress = true %}
+                    {% set ns.diag_occ = 'manual_suppress' %}
+                  {% endif %}
+                  {% set ns.pending_cmd = '' %}
+                  {% set ns.pending_ack_until = 0 %}
+                  {% set ns.pending_cmd_reason = '' %}
+                {% elif ns.pending_cmd == '' %}
+                  {# Unmatched OFF: unrelated obsolete ON cannot explain ON→OFF #}
+                  {% if manual_en and light_raw == 'off' and ns.occ_state == 'OCCUPIED'
+                      and light_from_known and ns.obsolete_cmd != 'off' %}
+                    {% set ns.manual_suppress = true %}
+                    {% set ns.diag_occ = 'manual_suppress' %}
+                  {% endif %}
+                {% endif %}
+              {% elif (not light_changed) and ns.pending_cmd != '' and light_ok and light_raw == ns.pending_cmd %}
+                {% set ns.diag_light = 'light_ack_' ~ light_raw %}
+                {% set ns.diag_light_reason = ns.pending_cmd_reason %}
+                {% set ns.pending_cmd = '' %}
+                {% set ns.pending_ack_until = 0 %}
+                {% set ns.pending_cmd_reason = '' %}
+              {% endif %}
+
+              {# --- 3) Authoritative lighting policy (after manual_suppress) --- #}
+              {% set cover_forces_off = live_cover_off %}
+              {% set cover_allows_on = live_cover_allows and live_cover_ok %}
+              {% set cover_unknown = cover_cfg and not live_cover_ok %}
+              {% set fl.activate_ok = ns.occ_state == 'OCCUPIED'
+                  and (not fl.decision_blocked)
+                  and trustworthy_retain
+                  and cover_allows_on
+                  and time_allowed_live
+                  and (not ns.manual_suppress) %}
+
+              {% if cover_forces_off %}
+                {% set ns.desired = 'off' %}
+                {% set ns.reason = 'cover_open' %}
+                {% set ns.cover_off_priority = true %}
+              {% elif ns.desired == 'off' and ns.reason in ['vacancy', 'unconfirmed_light'] %}
+                {# keep #}
+              {% elif ns.occ_state == 'VACANT' %}
+                {% set ns.desired = 'off' %}
+                {% set ns.reason = 'vacant' %}
+              {% elif ns.occ_state == 'OCCUPIED' %}
+                {% if cover_unknown or fl.decision_blocked %}
+                  {% set ns.desired = '' %}
+                {% elif fl.activate_ok %}
+                  {% set ns.desired = 'on' %}
+                  {% set ns.reason = 'cover_closing' if live_cover == 'closing' else 'occupied_cover_closed' %}
+                {% elif not cover_allows_on %}
+                  {% set ns.desired = 'off' %}
+                  {% set ns.reason = 'cover_open' %}
+                  {% set ns.cover_off_priority = true %}
+                {% else %}
+                  {% set ns.desired = '' %}
+                {% endif %}
+              {% endif %}
+
+              {# --- 3) Obsolete-command correction against CURRENT policy --- #}
+              {% if ns.obsolete_effect != '' %}
+                {% if ns.desired == 'on' and ns.obsolete_effect == 'off' %}
+                  {% set ns.desired = 'on' %}
+                  {% set ns.reason = 'corrective_on' %}
+                  {% set ns.last_cmd_dir = '' %}
+                {% elif cover_forces_off and ns.obsolete_effect == 'on' %}
+                  {% set ns.desired = 'off' %}
+                  {% set ns.reason = 'corrective_off' %}
+                  {% set ns.cover_off_priority = true %}
+                  {% set ns.last_cmd_dir = '' %}
+                {% elif ns.desired == 'off' and ns.obsolete_effect == 'on' %}
+                  {% set ns.desired = 'off' %}
+                  {% set ns.reason = 'corrective_off' %}
+                  {% set ns.last_cmd_dir = '' %}
+                {% elif ns.desired == '' and ns.occ_state == 'OCCUPIED' and fl.activate_ok and ns.obsolete_effect == 'off' %}
+                  {% set ns.desired = 'on' %}
+                  {% set ns.reason = 'corrective_on' %}
+                  {% set ns.last_cmd_dir = '' %}
+                {% elif ns.obsolete_effect == 'on' and ns.occ_state == 'VACANT' %}
+                  {% set ns.desired = 'off' %}
+                  {% set ns.reason = 'corrective_off' %}
+                  {% set ns.last_cmd_dir = '' %}
+                {% endif %}
+              {% endif %}
+
+              {# --- 4) Single final dispatch (direction-aware identical-command throttle) --- #}
+              {% set ns.dispatch = '' %}
+              {% set reported_matches = live_light_ok and (
+                  (ns.desired == 'on' and live_light_on) or (ns.desired == 'off' and not live_light_on)) %}
+
+              {% if ns.desired in ['on', 'off'] and live_light_ok %}
+                {% if ns.desired == 'on' and (not live_cover_allows or not time_allowed_live or snap_stale or ns.manual_suppress) %}
+                  {% set ns.dispatch = '' %}
+                {% elif reported_matches %}
+                  {% if ns.pending_cmd == ns.desired %}
+                    {% set ns.pending_cmd = '' %}
+                    {% set ns.pending_ack_until = 0 %}
+                    {% set ns.pending_cmd_reason = '' %}
+                  {% elif ns.pending_cmd != '' and ns.pending_cmd != ns.desired %}
+                    {% set ns.obsolete_cmd = ns.pending_cmd %}
+                    {% set ns.obsolete_until = now_ts + (ack_s * 2) %}
+                    {% set ns.pending_cmd = '' %}
+                    {% set ns.pending_ack_until = 0 %}
+                    {% set ns.pending_cmd_reason = '' %}
+                    {% set ns.diag_debug = (ns.diag_debug ~ '|obsolete_' ~ ns.obsolete_cmd)|trim('|') %}
+                  {% endif %}
+                  {% set ns.dispatch = '' %}
+                {% elif ns.pending_cmd == ns.desired and ns.pending_ack_until > now_ts %}
+                  {% set ns.dispatch = '' %}
+                {% elif ns.pending_cmd != '' and ns.pending_cmd != ns.desired %}
+                  {% set ns.obsolete_cmd = ns.pending_cmd %}
+                  {% set ns.obsolete_until = now_ts + (ack_s * 2) %}
+                  {% set ns.pending_cmd = '' %}
+                  {% set ns.pending_ack_until = 0 %}
+                  {% set ns.pending_cmd_reason = '' %}
+                  {% set ns.dispatch = ns.desired %}
+                {% elif ns.last_cmd_dir == ns.desired and ns.last_cmd_attempt_ts > 0
+                    and (now_ts - ns.last_cmd_attempt_ts) < retry_s %}
+                  {% set ns.dispatch = '' %}
+                {% else %}
+                  {% set ns.dispatch = ns.desired %}
+                {% endif %}
+              {% endif %}
+
+              {% if ns.dispatch == 'on' %}
+                {% set ab = namespace(until=0, unbounded=false, any=false) %}
+                {% if main_retain %}
+                  {% set ab.any = true %}
+                  {% set ab.unbounded = true %}
+                {% endif %}
+                {% if interference_retain %}
+                  {% set ab.any = true %}
+                  {% set ab.until = [ab.until, ns.last_pir_motion_ts + iz_to] | max %}
+                {% endif %}
+                {% if pir_retention_active %}
+                  {% set ab.any = true %}
+                  {% set ab.until = [ab.until, ns.last_pir_motion_ts + pir_ret] | max %}
+                {% endif %}
+                {# Watchdog globally invalidates OCCUPIED → cap ALL retention channels when applicable #}
+                {% if wd_en and ns.watchdog_deadline > now_ts and pir_ok and (not pir_on) %}
+                  {% if ab.unbounded %}
+                    {% set ab.unbounded = false %}
+                    {% set ab.until = ns.watchdog_deadline %}
+                    {% set ab.any = true %}
+                  {% elif ab.any %}
+                    {% set ab.until = [ab.until, ns.watchdog_deadline] | min %}
+                  {% endif %}
+                {% elif wd_en and ns.watchdog_deadline > 0 and now_ts >= ns.watchdog_deadline and pir_ok and (not pir_on) %}
+                  {% set ab.any = false %}
+                  {% set ab.unbounded = false %}
+                  {% set ab.until = 0 %}
+                  {% set ns.dispatch = '' %}
+                {% endif %}
+                {% if ab.unbounded %}
+                  {% set ns.auth_until = 0 %}
+                {% elif ab.any %}
+                  {% set ns.auth_until = ab.until %}
+                {% else %}
+                  {% set ns.auth_until = 0 %}
+                {% endif %}
+              {% endif %}
+
+              {% set wf = namespace(force=none) %}
+              {% if snap_stale and ns.dispatch == 'on' %}
+                {% set ns.dispatch = '' %}
+                {% set wf.force = 0.25 %}
+                {% set ns.diag_debug = (ns.diag_debug ~ '|stale_defer_on')|trim('|') %}
+              {% elif snap_stale and ns.dispatch == 'off' and ns.cover_off_priority and not live_cover_off %}
+                {% set ns.dispatch = '' %}
+                {% set wf.force = 0.25 %}
+              {% elif ns.defer_irreversible %}
+                {% set wf.force = 0.25 %}
+              {% endif %}
+              {# Future deadlines only — expired markers never force fast polling #}
+              {% set dl = namespace(items=[]) %}
+              {% if ns.vacancy_deadline > now_ts %}{% set dl.items = dl.items + [ns.vacancy_deadline] %}{% endif %}
+              {% if ns.interference_deadline > now_ts %}{% set dl.items = dl.items + [ns.interference_deadline] %}{% endif %}
+              {% if ns.watchdog_deadline > now_ts %}{% set dl.items = dl.items + [ns.watchdog_deadline] %}{% endif %}
+              {% if ns.recovery_deadline > now_ts %}{% set dl.items = dl.items + [ns.recovery_deadline] %}{% endif %}
+              {% if ns.uncertainty_deadline > now_ts %}{% set dl.items = dl.items + [ns.uncertainty_deadline] %}{% endif %}
+              {% if ns.pir_confirm_until > now_ts %}{% set dl.items = dl.items + [ns.pir_confirm_until] %}{% endif %}
+              {% if ns.vacancy_pir_until > now_ts %}{% set dl.items = dl.items + [ns.vacancy_pir_until] %}{% endif %}
+              {% if ns.pending_light_off_deadline > now_ts %}{% set dl.items = dl.items + [ns.pending_light_off_deadline] %}{% endif %}
+              {% if ns.pending_ack_until > now_ts %}{% set dl.items = dl.items + [ns.pending_ack_until] %}{% endif %}
+              {% if ns.obsolete_until > now_ts %}{% set dl.items = dl.items + [ns.obsolete_until] %}{% endif %}
+              {% if ns.auth_until > now_ts %}{% set dl.items = dl.items + [ns.auth_until] %}{% endif %}
+              {% if ns.last_pir_motion_ts > 0 and pir_cfg %}
+                {% set pir_ret_dl = ns.last_pir_motion_ts + pir_ret %}
+                {% set iz_ret_dl = ns.last_pir_motion_ts + iz_to %}
+                {% if pir_ret_dl > now_ts and pir_on and not main_retain %}{% set dl.items = dl.items + [pir_ret_dl] %}{% endif %}
+                {% if iz_ret_dl > now_ts and iz_on and not main_retain %}{% set dl.items = dl.items + [iz_ret_dl] %}{% endif %}
+                {% if confirm_age_ok and not ns.pir_confirm_consumed %}
+                  {% set conf_dl = ns.last_pir_motion_ts + pir_win %}
+                  {% if conf_dl > now_ts %}{% set dl.items = dl.items + [conf_dl] %}{% endif %}
+                {% endif %}
+              {% endif %}
+              {% set wt = namespace(wait_s=1.0) %}
+              {% if dl.items | length > 0 %}
+                {% set wt.wait_s = [1.0, (dl.items | min) - now_ts] | min %}
+                {% if wt.wait_s < 0.25 %}{% set wt.wait_s = 0.25 %}{% endif %}
+              {% endif %}
+              {% if wf.force is not none %}
+                {% set wt.wait_s = wf.force %}
+              {% endif %}
+
+              {{
+                {
+                  'occ_state': ns.occ_state,
+                  'pir_seen_on': ns.pir_seen_on,
+                  'pir_confirm_until': ns.pir_confirm_until,
+                  'pir_confirm_consumed': ns.pir_confirm_consumed,
+                  'last_pir_motion_ts': ns.last_pir_motion_ts,
+                  'vacancy_pir_until': ns.vacancy_pir_until,
+                  'vacancy_deadline': ns.vacancy_deadline,
+                  'interference_deadline': ns.interference_deadline,
+                  'watchdog_deadline': ns.watchdog_deadline,
+                  'recovery_deadline': ns.recovery_deadline,
+                  'uncertainty_deadline': ns.uncertainty_deadline,
+                  'pending_light_off_deadline': ns.pending_light_off_deadline,
+                  'pending_cmd': ns.pending_cmd,
+                  'pending_ack_until': ns.pending_ack_until,
+                  'pending_cmd_reason': ns.pending_cmd_reason,
+                  'obsolete_cmd': ns.obsolete_cmd,
+                  'obsolete_until': ns.obsolete_until,
+                  'last_cmd_attempt_ts': ns.last_cmd_attempt_ts,
+                  'last_cmd_dir': ns.last_cmd_dir,
+                  'pir_confirm_origin': ns.pir_confirm_origin,
+                  'auth_until': ns.auth_until,
+                  'cover_off_priority': ns.cover_off_priority,
+                  'invalidation_reason': ns.invalidation_reason,
+                  'manual_suppress': ns.manual_suppress,
+                  'initialized': ns.initialized,
+                  'desired': ns.desired,
+                  'reason': ns.reason,
+                  'diag_occ': ns.diag_occ,
+                  'diag_light': ns.diag_light,
+                  'diag_light_reason': ns.diag_light_reason,
+                  'diag_debug': ns.diag_debug,
+                  'reject_ghost': ns.reject_ghost,
+                  'wait_s': wt.wait_s,
+                  'dispatch': ns.dispatch,
+                  'z1_raw': z1_raw,
+                  'iz_raw': iz_raw,
+                  'pir_raw': pir_raw,
+                  'cover_raw': cover_raw,
+                  'light_raw': light_raw
+                }
+              }}
+
+        - alias: "Aplikácia výsledku evaluácie"
+          variables:
+            occ_state: "{{ eval.occ_state }}"
+            pir_seen_on: "{{ eval.pir_seen_on }}"
+            pir_confirm_until: "{{ eval.pir_confirm_until }}"
+            pir_confirm_consumed: "{{ eval.pir_confirm_consumed }}"
+            last_pir_motion_ts: "{{ eval.last_pir_motion_ts }}"
+            vacancy_pir_until: "{{ eval.vacancy_pir_until }}"
+            vacancy_deadline: "{{ eval.vacancy_deadline }}"
+            interference_deadline: "{{ eval.interference_deadline }}"
+            watchdog_deadline: "{{ eval.watchdog_deadline }}"
+            recovery_deadline: "{{ eval.recovery_deadline }}"
+            uncertainty_deadline: "{{ eval.uncertainty_deadline }}"
+            pending_light_off_deadline: "{{ eval.pending_light_off_deadline }}"
+            pending_cmd: "{{ eval.pending_cmd }}"
+            pending_ack_until: "{{ eval.pending_ack_until }}"
+            pending_cmd_reason: "{{ eval.pending_cmd_reason }}"
+            obsolete_cmd: "{{ eval.obsolete_cmd }}"
+            obsolete_until: "{{ eval.obsolete_until }}"
+            last_cmd_attempt_ts: "{{ eval.last_cmd_attempt_ts }}"
+            last_cmd_dir: "{{ eval.last_cmd_dir }}"
+            pir_confirm_origin: "{{ eval.pir_confirm_origin }}"
+            auth_until: "{{ eval.auth_until }}"
+            cover_off_priority: "{{ eval.cover_off_priority }}"
+            invalidation_reason: "{{ eval.invalidation_reason }}"
+            manual_suppress: "{{ eval.manual_suppress }}"
+            initialized: "{{ eval.initialized }}"
+            desired_light: "{{ eval.desired }}"
+            action_reason: "{{ eval.reason }}"
+            diag_occ: "{{ eval.diag_occ }}"
+            diag_light: "{{ eval.diag_light }}"
+            diag_light_reason: "{{ eval.diag_light_reason }}"
+            diag_debug: "{{ eval.diag_debug }}"
+            reject_ghost: "{{ eval.reject_ghost }}"
+            wait_timeout: "{{ eval.wait_s }}"
+            dispatch_light: "{{ eval.dispatch }}"
+            prev_z1: "{{ eval.z1_raw }}"
+            prev_iz: "{{ eval.iz_raw }}"
+            prev_pir: "{{ eval.pir_raw }}"
+            prev_cover: "{{ eval.cover_raw }}"
+            prev_light: "{{ eval.light_raw }}"
+            last_diag_occ: "{{ '' if eval.diag_occ == 'vacant' else last_diag_occ }}"
+
+        - alias: "Vypnúť svetlo"
+          if:
+            - condition: template
+              value_template: >-
+                {{
+                  dispatch_light == 'off'
+                  and not is_state(target_light_id, 'off')
+                  and states(target_light_id) not in ['unknown', 'unavailable']
+                  and (
+                    (
+                      (cover_configured | bool)
+                      and states(window_cover_id) in ['open', 'opening']
+                    )
+                    or (
+                      not (
+                        (cover_configured | bool)
+                        and states(window_cover_id) in ['open', 'opening']
+                      )
+                      and states(zone1_sensor_id) == prev_z1
+                      and (
+                        not (pir_configured | bool)
+                        or states(pir_sensor_id) == prev_pir
+                      )
+                      and (
+                        not (interference_configured | bool)
+                        or states(interference_zone_sensor_id) == prev_iz
+                      )
+                      and (
+                        not (cover_configured | bool)
+                        or states(window_cover_id) == prev_cover
+                      )
+                    )
+                  )
+                }}
+          then:
+            - variables:
+                pending_cmd: "off"
+                pending_ack_until: "{{ now().timestamp() + (cmd_ack_seconds | float(8)) }}"
+                pending_cmd_reason: "{{ action_reason }}"
+                last_cmd_attempt_ts: "{{ now().timestamp() }}"
+                last_cmd_dir: "off"
+            - continue_on_error: true
+              action: light.turn_off
+              target:
+                entity_id: "{{ target_light_id }}"
+            - variables:
+                diag_light: "{{ diag_light if diag_light not in ['', none] else 'light_cmd_off' }}"
+                diag_light_reason: "{{ action_reason }}"
+
+        - alias: "Zapnúť svetlo"
+          if:
+            - condition: template
+              value_template: >-
+                {{
+                  dispatch_light == 'on'
+                  and occ_state == 'OCCUPIED'
+                  and not (manual_suppress | bool)
+                  and not is_state(target_light_id, 'on')
+                  and states(target_light_id) not in ['unknown', 'unavailable']
+                  and states(zone1_sensor_id) == prev_z1
+                  and (
+                    not (pir_configured | bool)
+                    or states(pir_sensor_id) == prev_pir
+                  )
+                  and (
+                    not (interference_configured | bool)
+                    or states(interference_zone_sensor_id) == prev_iz
+                  )
+                  and (
+                    not (cover_configured | bool)
+                    or (
+                      states(window_cover_id) in ['closed', 'closing']
+                      and states(window_cover_id) == prev_cover
+                    )
+                  )
+                  and (
+                    (allow_time_start == allow_time_end)
+                    or (
+                      allow_time_start < allow_time_end
+                      and now().strftime('%H:%M:%S') >= allow_time_start
+                      and now().strftime('%H:%M:%S') <= allow_time_end
+                    )
+                    or (
+                      allow_time_start > allow_time_end
+                      and (
+                        now().strftime('%H:%M:%S') >= allow_time_start
+                        or now().strftime('%H:%M:%S') <= allow_time_end
+                      )
+                    )
+                  )
+                  and (
+                    (auth_until | float(0)) == 0
+                    or now().timestamp() < (auth_until | float(0))
+                  )
+                }}
+          then:
+            - variables:
+                pending_cmd: "on"
+                pending_ack_until: "{{ now().timestamp() + (cmd_ack_seconds | float(8)) }}"
+                pending_cmd_reason: "{{ action_reason }}"
+                last_cmd_attempt_ts: "{{ now().timestamp() }}"
+                last_cmd_dir: "on"
+            - continue_on_error: true
+              action: light.turn_on
+              target:
+                entity_id: "{{ target_light_id }}"
+            - variables:
+                diag_light: "{{ diag_light if diag_light not in ['', none] else 'light_cmd_on' }}"
+                diag_light_reason: "{{ action_reason }}"
+
+        - alias: "Diagnostika"
+          if:
+            - condition: template
+              value_template: >-
+                {% set lr = diag_light_reason if diag_light_reason not in ['', none] else action_reason %}
+                {{
+                  (diag_occ not in ['', none] and diag_occ != last_diag_occ)
+                  or (diag_light not in ['', none] and (diag_light ~ '|' ~ lr) != last_diag_light)
+                  or ((debug_mode | bool) and (reject_ghost | bool) and ('ghost|' ~ occ_state) != last_diag_dbg)
+                  or ((debug_mode | bool) and diag_debug not in ['', none] and ('dbg|' ~ diag_debug) != last_diag_dbg)
+                }}
+          then:
+            - variables:
+                diag_message: >-
+                  {% set lr = diag_light_reason if diag_light_reason not in ['', none] else action_reason %}
+                  {% set p = namespace(parts=[]) %}
+                  {% if diag_occ not in ['', none] and diag_occ != last_diag_occ %}
+                    {% if diag_occ == 'occupied' %}
+                      {% set p.parts = p.parts + ['Potvrdená obsadenosť.'] %}
+                    {% elif diag_occ == 'vacant' %}
+                      {% set p.parts = p.parts + ['Potvrdená neprítomnosť — session ukončená.'] %}
+                    {% elif diag_occ == 'watchdog_expired' %}
+                      {% set p.parts = p.parts + ['Watchdog hlavnej zóny vypršal — vacancy countdown.'] %}
+                    {% elif diag_occ == 'uncertainty_timeout' %}
+                      {% set p.parts = p.parts + ['Timeout neistoty senzorov — vacancy politika.'] %}
+                    {% elif diag_occ == 'recovery_timeout' %}
+                      {% set p.parts = p.parts + ['Timeout UNVERIFIED recovery — vacancy politika.'] %}
+                    {% elif diag_occ == 'interference_timeout' %}
+                      {% set p.parts = p.parts + ['Timeout interferenčnej zóny.'] %}
+                    {% elif diag_occ == 'manual_suppress' %}
+                      {% set p.parts = p.parts + ['Manuálne OFF — potlačené opätovné zapnutie do konca session.'] %}
+                    {% elif diag_occ in ['init', 'init_unverified', 'init_occupied_both_on', 'init_unverified_unavailable'] %}
+                      {% set p.parts = p.parts + ['Inicializácia: ' ~ diag_occ ~ ' / stav=' ~ occ_state ~ '.'] %}
+                    {% else %}
+                      {% set p.parts = p.parts + [diag_occ] %}
+                    {% endif %}
+                  {% endif %}
+                  {% if diag_light not in ['', none] and (diag_light ~ '|' ~ lr) != last_diag_light %}
+                    {% if diag_light == 'light_ack_on' %}
+                      {% set p.parts = p.parts + ['Svetlo ON (' ~ lr ~ ') — potvrdené zariadením.'] %}
+                    {% elif diag_light == 'light_cmd_on' %}
+                      {% set p.parts = p.parts + ['Svetlo ON (' ~ lr ~ ') — príkaz odoslaný (doručenie nepotvrdené).'] %}
+                    {% elif diag_light == 'light_ack_off' %}
+                      {% set p.parts = p.parts + ['Svetlo OFF (' ~ lr ~ ') — potvrdené zariadením.'] %}
+                    {% elif diag_light in ['light_cmd_off', 'light_off_unconfirmed'] %}
+                      {% set p.parts = p.parts + ['Svetlo OFF (' ~ lr ~ ') — príkaz/politika (doručenie nepotvrdené).'] %}
+                    {% endif %}
+                  {% endif %}
+                  {% if (debug_mode | bool) and (reject_ghost | bool) and ('ghost|' ~ occ_state) != last_diag_dbg %}
+                    {% set p.parts = p.parts + ['DEBUG: zamietnutý FP2 ghost (stav=' ~ occ_state ~ ').'] %}
+                  {% elif (debug_mode | bool) and diag_debug not in ['', none] and ('dbg|' ~ diag_debug) != last_diag_dbg %}
+                    {% set p.parts = p.parts + ['DEBUG: ' ~ diag_debug ~ ' (stav=' ~ occ_state ~ ').'] %}
+                  {% endif %}
+                  {{ p.parts | join(' ') }}
+                last_diag_occ: "{{ diag_occ if diag_occ not in ['', none] else last_diag_occ }}"
+                last_diag_light: >-
+                  {% set lr = diag_light_reason if diag_light_reason not in ['', none] else action_reason %}
+                  {{ (diag_light ~ '|' ~ lr) if diag_light not in ['', none] else last_diag_light }}
+                last_diag_dbg: >-
+                  {{
+                    ('ghost|' ~ occ_state) if ((debug_mode | bool) and (reject_ghost | bool))
+                    else (('dbg|' ~ diag_debug) if ((debug_mode | bool) and diag_debug not in ['', none]) else last_diag_dbg)
+                  }}
+            - continue_on_error: true
+              if:
+                - condition: template
+                  value_template: "{{ diag_message | trim | length > 0 }}"
+              then:
+                - continue_on_error: true
+                  action: logbook.log
                   data:
-                    title: "Spoľahlivé osvetlenie"
-                    message: "Automatizácia sa spustila, ale žiadna podmienka nebola splnená."
+                    name: "{{ log_name }}"
+                    message: "{{ diag_message }}"
+                    entity_id: "{{ target_light_id }}"
+                - alias: "Voliteľné notifikácie"
+                  continue_on_error: true
+                  if:
+                    - condition: template
+                      value_template: >-
+                        {{ (notification_services | count > 0)
+                           and (diag_occ not in ['', none] or diag_light in ['light_ack_on', 'light_ack_off', 'light_off_unconfirmed']) }}
+                  then:
+                    - repeat:
+                        for_each: "{{ notification_services }}"
+                        sequence:
+                          - continue_on_error: true
+                            action: "{{ repeat.item }}"
+                            data:
+                              title: "{{ log_name }}"
+                              message: "{{ diag_message }}"
 
-mode: restart
+        - alias: "Čakanie na zmenu stavu / deadline"
+          wait_template: >-
+            {{
+              states(zone1_sensor_id) != prev_z1
+              or states(target_light_id) != prev_light
+              or (
+                (pir_configured | bool)
+                and (pir_sensor_id not in [none, '', []])
+                and states(pir_sensor_id) != prev_pir
+              )
+              or (
+                (interference_configured | bool)
+                and (interference_zone_sensor_id not in [none, '', []])
+                and states(interference_zone_sensor_id) != prev_iz
+              )
+              or (
+                (cover_configured | bool)
+                and (window_cover_id not in [none, '', []])
+                and states(window_cover_id) != prev_cover
+              )
+            }}
+          timeout:
+            seconds: "{{ wait_timeout | float(1) }}"
+          continue_on_timeout: true
+
+mode: single
+max_exceeded: silent
