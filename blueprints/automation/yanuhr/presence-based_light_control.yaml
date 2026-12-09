@@ -1,4 +1,4 @@
-# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V10
+# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V10.1
 # Architektúra: jeden dlhodobo bežiaci controller (mode: single), interný stavový
 # automat prítomnosti (Layer A) a samostatná politika osvetlenia (Layer B).
 # Bez helperov, bez perzistentného úložiska. Runtime stav zaniká pri reštarte/reload.
@@ -9,10 +9,9 @@
 # Čakanie: wait_template nad živými stavmi (nie templated state-trigger entity_id).
 # Snapshot/poll: zvyšková race medzi last live-read a commit/service zostáva.
 # UNVERIFIED PIR motion = entry provenance (nie session).
-# V8/V9: entry transfer; expire obsolete before attribution; WD auth cap; init fres;
-#        manual OFF ignores unrelated obsolete ON.
-# V10: default PIR confirm 30s (held-ON corroboration); transient FP2 dropout recovery
-#      within vacancy countdown when continuous PIR ON survives; blocked-ON diagnostics.
+# V10: default PIR confirm 30s; transient FP2 dropout recovery with continuous PIR ON.
+# V10.1: dropout recovery bounded by pir_confirmation_window age; startup both-ON does
+#        not invent OFF→ON motion; richer blocked-ON / final-action diagnostics.
 
 blueprint:
   name: Autonómne osvetlenie (FP2 + PIR)
@@ -81,10 +80,13 @@ blueprint:
           multiple: false
 
     interference_zone_sensor:
-      name: FP2 senzor prítomnosti (interferenčná zóna)
+      name: FP2 senzor prítomnosti (doplnková zóna s nižšou dôveryhodnosťou)
       description: >
-        Voliteľná interferenčná / okrajová zóna FP2. Nemala by reprezentovať miesto
-        dlhodobého sedenia. Prázdne = interferenčná zóna sa nepoužíva.
+        Voliteľný pozitívny dôkaz obsadenosti z doplnkovej FP2 zóny (nie vylúčenie zóny).
+        Môže prispieť k potvrdeniu a časovo ohraničenej retencii, keď to povoľuje PIR.
+        Nevyberajte zóny s ventilátorom, pohybujúcimi sa závesmi ani inými známymi falošnými
+        zdrojmi. Nevyberajte agregovanú FP2 prítomnosť, ak zahŕňa vylúčené zóny.
+        Prázdne = do rozhodnutí o obsadenosti vstupuje len hlavná zóna.
       default: ""
       selector:
         entity:
@@ -184,10 +186,11 @@ blueprint:
               unit_of_measurement: s
 
         interference_timeout:
-          name: Timeout interferenčnej zóny
+          name: Timeout doplnkovej FP2 zóny
           description: >
-            Maximálne udržanie / potvrdenie obsadenosti len z interferenčnej zóny od poslednej
-            skutočnej PIR aktivácie. Po vypršaní nasleduje bežný vacancy countdown.
+            Maximálne udržanie / potvrdenie obsadenosti len z doplnkovej (nižšia dôvera) FP2
+            zóny od poslednej skutočnej PIR aktivácie. Po vypršaní nasleduje bežný vacancy
+            countdown. Neaktívne, ak vstup doplnkovej zóny nie je nastavený.
           default: 10
           selector:
             number:
@@ -219,7 +222,9 @@ blueprint:
           name: Prísna anti-ghost obnova
           description: >
             Zapnuté (odporúčané) — počas PENDING_VACANCY samotné FP2 nezruší vacancy;
-            potrebný čerstvý PIR. Vypnuté — návrat hlavnej zóny FP2 môže obnoviť obsadenosť
+            potrebný čerstvý PIR alebo ohraničená výnimka krátkeho výpadku hlavnej zóny
+            (continuous PIR ON do veku pir_confirmation_window, v rámci pôvodného vacancy
+            deadline). Vypnuté — návrat hlavnej zóny FP2 môže obnoviť obsadenosť
             (okrem watchdog invalidácie).
           default: true
           selector:
@@ -371,9 +376,18 @@ actions:
       diag_light_reason: ""
       diag_debug: ""
       diag_block_reason: ""
+      pir_age_s: -1
+      pir_episode_eligible: false
+      main_retain_flag: false
+      pir_retention_flag: false
+      interference_retain_flag: false
+      dropout_eligible: false
+      vac_remain_s: 0
+      auth_remain_s: 0
       reject_ghost: false
       wait_timeout: 1
       dispatch_light: ""
+      on_service_attempted: false
 
   - alias: "Diagnostika — štart controllera"
     continue_on_error: true
@@ -555,8 +569,10 @@ actions:
                       and ns.pir_confirm_until > now_ts) %}
               {% set pir_motion_age_ok = pir_cfg and ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) <= pir_ret %}
               {% set pir_retention_active = pir_cfg and pir_ok and pir_on and pir_motion_age_ok %}
-              {# Continuous PIR ON surviving a brief main-zone dropout (session retention corroboration) #}
-              {% set pir_continuous_on = pir_cfg and pir_ok and pir_on and ns.pir_seen_on and ns.last_pir_motion_ts > 0 %}
+              {# Dropout corroboration: continuous PIR ON from a genuine OFF→ON, age ≤ pir_win.
+                 Does not refresh motion ts; does not affect stationary main-zone retention. #}
+              {% set pir_continuous_on = pir_cfg and pir_ok and pir_on and ns.pir_seen_on
+                  and ns.last_pir_motion_ts > 0 and confirm_age_ok %}
               {% set iz_motion_age_ok = pir_cfg and ns.last_pir_motion_ts > 0 and (now_ts - ns.last_pir_motion_ts) <= iz_to %}
               {% set main_retain = z1_ok and z1_on %}
               {% set interference_retain = pir_cfg and iz_on and iz_ok and not z1_on and iz_motion_age_ok %}
@@ -613,11 +629,10 @@ actions:
                     {% set ns.recovery_deadline = now_ts + unc_to %}
                     {% set ns.diag_occ = 'init_unverified_unavailable' %}
                   {% elif pir_ok and pir_on and main_retain %}
-                    {# Startup both-ON exception (observed snapshot, not reconstructed OFF→ON) #}
+                    {# Startup both-ON exception: occupancy only; do NOT invent OFF→ON motion ts #}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.pir_seen_on = true %}
                     {% set ns.pir_confirm_consumed = true %}
-                    {% set ns.last_pir_motion_ts = now_ts %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied_both_on' %}
                   {% elif light_on and main_retain %}
@@ -867,8 +882,8 @@ actions:
                   {% set vacancy_pir_fresh = ns.vacancy_pir_until > now_ts %}
                   {% set protected_inv = ns.invalidation_reason in ['watchdog', 'recovery'] %}
                   {# Transient dropout: restore established session inside original vacancy window
-                     when continuous PIR ON survived the main-zone interruption. Not new entry;
-                     not after VACANT; not for watchdog/startup recovery; FP2 alone insufficient. #}
+                     when continuous PIR ON (age ≤ pir_win from genuine OFF→ON) survived the
+                     main-zone interruption. Not new entry; not after VACANT; not WD/startup. #}
                   {% set dropout_ok = (not protected_inv)
                       and ns.invalidation_reason == 'vacancy'
                       and main_retain
@@ -1201,6 +1216,15 @@ actions:
                 {% set wf.force = 0.25 %}
               {% endif %}
 
+              {# Diagnostic context (exported; ages are for message body only, not dedup keys) #}
+              {% set pir_age_s = (now_ts - ns.last_pir_motion_ts) if ns.last_pir_motion_ts > 0 else -1 %}
+              {% set vac_remain_s = (ns.vacancy_deadline - now_ts) if ns.vacancy_deadline > now_ts else 0 %}
+              {% set auth_remain_s = (ns.auth_until - now_ts) if ns.auth_until > now_ts else 0 %}
+              {% set dropout_eligible = (ns.occ_state == 'PENDING_VACANCY')
+                  and (ns.invalidation_reason == 'vacancy')
+                  and main_retain and pir_continuous_on
+                  and ns.vacancy_deadline > now_ts %}
+
               {# Targeted blocked-ON diagnostics (cover closed/closing, light OFF, presence active) #}
               {% set cover_wants_on = cover_cfg and live_cover in ['closed', 'closing'] %}
               {% set presence_active = main_retain or (pir_cfg and pir_on) or (iz_cfg and iz_on) %}
@@ -1210,7 +1234,9 @@ actions:
                     {% set ns.diag_block_reason = 'manual_suppression' %}
                   {% elif not time_allowed_live %}
                     {% set ns.diag_block_reason = 'outside_allowed_time' %}
-                  {% elif cover_unknown or not cover_allows_on %}
+                  {% elif cover_unknown %}
+                    {% set ns.diag_block_reason = 'cover_not_eligible' %}
+                  {% elif not cover_allows_on %}
                     {% set ns.diag_block_reason = 'cover_not_eligible' %}
                   {% elif fl.decision_blocked %}
                     {% set ns.diag_block_reason = 'sensor_uncertainty' %}
@@ -1219,7 +1245,7 @@ actions:
                   {% elif ns.occ_state == 'PENDING_VACANCY' %}
                     {% if ns.reject_ghost %}
                       {% set ns.diag_block_reason = 'strict_recovery_rejected' %}
-                    {% elif main_retain and pir_continuous_on %}
+                    {% elif main_retain and pir_on and ns.pir_seen_on and not pir_continuous_on %}
                       {% set ns.diag_block_reason = 'dropout_recovery_not_eligible' %}
                     {% else %}
                       {% set ns.diag_block_reason = 'pending_vacancy' %}
@@ -1318,6 +1344,14 @@ actions:
                   'diag_light_reason': ns.diag_light_reason,
                   'diag_debug': ns.diag_debug,
                   'diag_block_reason': ns.diag_block_reason,
+                  'pir_age_s': pir_age_s,
+                  'pir_episode_eligible': pir_episode_eligible,
+                  'main_retain': main_retain,
+                  'pir_retention_active': pir_retention_active,
+                  'interference_retain': interference_retain,
+                  'dropout_eligible': dropout_eligible,
+                  'vac_remain_s': vac_remain_s,
+                  'auth_remain_s': auth_remain_s,
                   'reject_ghost': ns.reject_ghost,
                   'wait_s': wt.wait_s,
                   'dispatch': ns.dispatch,
@@ -1363,15 +1397,33 @@ actions:
             diag_light_reason: "{{ eval.diag_light_reason }}"
             diag_debug: "{{ eval.diag_debug }}"
             diag_block_reason: "{{ eval.diag_block_reason }}"
+            pir_age_s: "{{ eval.pir_age_s }}"
+            pir_episode_eligible: "{{ eval.pir_episode_eligible }}"
+            main_retain_flag: "{{ eval.main_retain }}"
+            pir_retention_flag: "{{ eval.pir_retention_active }}"
+            interference_retain_flag: "{{ eval.interference_retain }}"
+            dropout_eligible: "{{ eval.dropout_eligible }}"
+            vac_remain_s: "{{ eval.vac_remain_s }}"
+            auth_remain_s: "{{ eval.auth_remain_s }}"
             reject_ghost: "{{ eval.reject_ghost }}"
             wait_timeout: "{{ eval.wait_s }}"
             dispatch_light: "{{ eval.dispatch }}"
+            on_service_attempted: false
             prev_z1: "{{ eval.z1_raw }}"
             prev_iz: "{{ eval.iz_raw }}"
             prev_pir: "{{ eval.pir_raw }}"
             prev_cover: "{{ eval.cover_raw }}"
             prev_light: "{{ eval.light_raw }}"
             last_diag_occ: "{{ '' if eval.diag_occ == 'vacant' else last_diag_occ }}"
+
+        - alias: "Reset blocked-episode dedup"
+          variables:
+            last_diag_block: >-
+              {% set light_now = states(target_light_id) %}
+              {% set cover_now = states(window_cover_id) if (cover_configured | bool) else 'none' %}
+              {% set episode_over = (light_now == 'on')
+                  or ((cover_configured | bool) and cover_now in ['open', 'opening']) %}
+              {{ '' if episode_over else (last_diag_block | default('')) }}
 
         - alias: "Vypnúť svetlo"
           if:
@@ -1475,6 +1527,8 @@ actions:
                 pending_cmd_reason: "{{ action_reason }}"
                 last_cmd_attempt_ts: "{{ now().timestamp() }}"
                 last_cmd_dir: "on"
+                on_service_attempted: true
+                last_diag_block: ""
             - continue_on_error: true
               action: light.turn_on
               target:
@@ -1482,6 +1536,35 @@ actions:
             - variables:
                 diag_light: "{{ diag_light if diag_light not in ['', none] else 'light_cmd_on' }}"
                 diag_light_reason: "{{ action_reason }}"
+
+        - alias: "Diagnostika — final ON rejected"
+          continue_on_error: true
+          if:
+            - condition: template
+              value_template: >-
+                {{
+                  (debug_mode | bool)
+                  and dispatch_light == 'on'
+                  and not (on_service_attempted | bool)
+                  and not is_state(target_light_id, 'on')
+                  and states(target_light_id) not in ['unknown', 'unavailable', '']
+                  and ('block|final_action_rejected|' ~ occ_state) != (last_diag_block | default(''))
+                }}
+          then:
+            - variables:
+                diag_block_reason: "final_action_rejected"
+                diag_debug: "{{ (diag_debug ~ '|final_action_rejected')|trim('|') }}"
+                last_diag_block: "{{ 'block|final_action_rejected|' ~ occ_state }}"
+            - continue_on_error: true
+              action: logbook.log
+              data:
+                name: "{{ log_name }}"
+                message: >-
+                  DEBUG BLOCK: final_action_rejected | occ={{ occ_state }}
+                  | candidate_on=true | service_attempted=false
+                  | z1={{ prev_z1 }} | pir={{ prev_pir }} | cover={{ prev_cover }}
+                  | light={{ states(target_light_id) }} | auth_until={{ auth_until }}
+                entity_id: "{{ target_light_id }}"
 
         - alias: "Diagnostika"
           if:
@@ -1545,9 +1628,16 @@ actions:
                       ~ ' | light=' ~ prev_light
                       ~ ' | desired=' ~ desired_light
                       ~ ' | dispatch=' ~ dispatch_light
+                      ~ ' | pir_age_s=' ~ pir_age_s
+                      ~ ' | pir_eligible=' ~ pir_episode_eligible
+                      ~ ' | main_retain=' ~ main_retain_flag
+                      ~ ' | pir_retain=' ~ pir_retention_flag
+                      ~ ' | iz_retain=' ~ interference_retain_flag
+                      ~ ' | dropout_eligible=' ~ dropout_eligible
+                      ~ ' | vac_remain_s=' ~ vac_remain_s
+                      ~ ' | auth_remain_s=' ~ auth_remain_s
                       ~ ' | pir_origin=' ~ pir_confirm_origin
                       ~ ' | pir_consumed=' ~ pir_confirm_consumed
-                      ~ ' | vac_dl=' ~ vacancy_deadline
                     ] %}
                   {% endif %}
                   {% if (debug_mode | bool) and (reject_ghost | bool) and ('ghost|' ~ occ_state) != last_diag_dbg %}
