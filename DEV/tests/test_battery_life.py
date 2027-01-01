@@ -16,9 +16,6 @@ from battery_jinja import (
 )
 
 
-PROD_V5 = PROD_BLUEPRINT.read_text(encoding="utf-8")
-
-
 def make_sim(**cfg) -> BatterySim:
     sim = BatterySim()
     sim.cfg.update(cfg)
@@ -70,13 +67,15 @@ def test_blueprint_inputs_defaults_and_simplicity():
     assert BLUEPRINT.exists()
 
 
-def test_production_v5_untouched():
-    text = PROD_BLUEPRINT.read_text(encoding="utf-8")
-    assert text == PROD_V5
-    assert "Battery Monitor v5" in text
-    assert "notification_id: battery_low" in text
-    assert "monitoring_mode" not in text
+def test_production_matches_approved_dev():
+    prod = PROD_BLUEPRINT.read_text(encoding="utf-8")
+    dev = BLUEPRINT.read_text(encoding="utf-8")
+    assert prod == dev
+    assert "Battery Monitor v6.1" in prod
+    assert "monitoring_mode" in prod
+    assert "notification_id: battery_low" not in prod
     assert Path(PROD_BLUEPRINT).exists()
+    assert Path(BLUEPRINT).exists()
 
 
 def test_manual_mode_backward_compatible_selected_sensors_only():

@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválená a zdokumentovaná produkčná verzia je **Adaptívne tienenie V3.2**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2** a **Battery Monitor V6.1**.
 
 ## Princíp projektu
 
@@ -42,6 +42,23 @@ Priamy odkaz na import:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/adaptive_shading.yaml
 ```
 
+#### Battery Monitor
+
+- **Názov:** Battery Monitor v6.1 – Simple iOS Daily
+- **Účel:** Raz denne skontroluje batérie a na iPhone pošle jednu súhrnnú notifikáciu so zariadeniami na limite alebo pod ním. Manuálny režim kontroluje vybrané senzory. Automatický režim vyhľadá percentuálne batérie a umožní vybrané entity vylúčiť.
+- **Verzia:** 6.1.0
+- **Minimálna verzia Home Assistant:** 2024.10.0
+- **Produkčný blueprint:** [`blueprints/automation/yanuhr/battery_life.yaml`](blueprints/automation/yanuhr/battery_life.yaml)
+- **Dokumentácia:** [`docs/battery_life.md`](docs/battery_life.md)
+
+[![Import blueprintu Battery Monitor do Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fyanuhr%2Fhome-assistant-blueprints%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fyanuhr%2Fbattery_life.yaml)
+
+Priamy odkaz na import:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/battery_life.yaml
+```
+
 ### Ďalšie produkčné blueprinty
 
 Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba názov, stručný účel podľa produkčného YAML a odkaz na súbor.
@@ -49,7 +66,6 @@ Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba n
 | Názov | Účel | Produkčný blueprint |
 | --- | --- | --- |
 | Aqara P100 Mailbox Notification | Detekcia aktivity schránky zo senzora Aqara P100 cez Zigbee2MQTT a odoslanie mobilnej notifikácie. | [`aqara_p100_mailbox_notification.yaml`](blueprints/automation/yanuhr/aqara_p100_mailbox_notification.yaml) |
-| Battery Monitor v5 – Simple iOS Daily | Denná súhrnná notifikácia vybraných batérií na iPhone. | [`battery_life.yaml`](blueprints/automation/yanuhr/battery_life.yaml) |
 | Kontextové vyhodnocovanie vchodových dverí (V1) | Klasifikácia jedného cyklu vchodových dverí a voliteľné notifikácie podľa typu udalosti. | [`door_context.yaml`](blueprints/automation/yanuhr/door_context.yaml) |
 | Monitorovanie stavu smart zámkov | Notifikácie pri zmene stavu zámkov, vrátane odomknutia, zamknutia a zaseknutia. | [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) |
 | Frigate – mobilné notifikácie (eventy) | Mobilné notifikácie pri udalostiach z Frigate podľa kamery, štítku, zóny a závažnosti. | [`frigate_notifications.yaml`](blueprints/automation/yanuhr/frigate_notifications.yaml) |
@@ -78,6 +94,12 @@ Pre Adaptívne tienenie použite:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/adaptive_shading.yaml
 ```
 
+Pre Battery Monitor použite:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/battery_life.yaml
+```
+
 Home Assistant si zapamätá URL, z ktorej bol blueprint importovaný. Pri ďalšej aktualizácii preto znova importujte ten istý produkčný odkaz.
 
 ## Verzovanie
@@ -90,10 +112,11 @@ Formát Git tagu:
 <nazov-blueprintu>-v<major>.<minor>.<patch>
 ```
 
-Aktuálne vydanie Adaptívneho tienenia:
+Aktuálne vydania zrevidovaných blueprintov:
 
 ```text
 adaptive-shading-v3.2.0
+battery-monitor-v6.1.0
 ```
 
 Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
