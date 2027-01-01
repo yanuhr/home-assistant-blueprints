@@ -1,12 +1,12 @@
-# Door & Lock Monitor V1.0.0
+# Door & Lock Monitor V1.0.1
 
 Blueprint monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok. Posiela krátke slovenské notifikácie. Zámok nikdy automaticky nezamyká ani neodomyká.
 
-Táto dokumentácia popisuje produkčnú verziu **1.0.0**.
+Táto dokumentácia popisuje produkčnú verziu **1.0.1**.
 
 - Produkčný blueprint: [`blueprints/automation/yanuhr/door_lock_monitor.yaml`](../blueprints/automation/yanuhr/door_lock_monitor.yaml)
 - Minimálna verzia Home Assistant: **2024.10.0**
-- Git tag: `door-lock-monitor-v1.0.0`
+- Git tag: `door-lock-monitor-v1.0.1`
 
 Jedna inštancia automatizácie patrí jedným fyzickým dverám alebo bráne. Ďalšie dvere vyžadujú ďalšiu inštanciu.
 
@@ -100,7 +100,7 @@ Ak nie je možné jednoducho potvrdiť, že inú notifikáciu už odošle releva
 
 ## Voľný prechod po odomknutí
 
-Po skutočnom odomknutí sa odošle úvodná notifikácia. Počas nasledujúcich minút sa bežné otvorenia a zatvorenia nehlásia.
+Po skutočnom odomknutí sa odošle úvodná notifikácia. Od tohto potvrdeného odomknutia sa počas nasledujúcich minút bežné otvorenia a zatvorenia nehlásia. Pri aktívnom okne voľného prechodu preto stačí spoločná notifikácia z udalosti odomknutia, aj keď sa dvere otvoria ešte počas `group_seconds`.
 
 - Ďalší pohyb dverí toto obdobie nepredlžuje.
 - Po uplynutí intervalu sa bežné notifikácie obnovia. Samotné uplynutie notifikáciu nevytvorí.
@@ -138,6 +138,12 @@ Ak Home Assistant pri importe hlási nižšiu verziu, najprv aktualizujte Home A
 - Offline regresné testy overujú šablóny blueprintu. Živý beh v Home Assistant táto dokumentácia ako otestovaný neuvádza.
 
 ## História zmien
+
+### 1.0.1
+
+- Okno voľného prechodu potláča bežné udalosti dverí už od potvrdeného odomknutia, nie až po uplynutí `group_seconds`.
+- Typické odomknutie a následné otvorenie dverí znova pošle jednu spoločnú notifikáciu.
+- Pri vypnutom okne voľného prechodu a `group_seconds = 0` sa bežné udalosti dverí naďalej hlásia.
 
 ### 1.0.0
 

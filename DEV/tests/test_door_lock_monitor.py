@@ -388,7 +388,7 @@ def messages(results: list[dict]) -> list[str]:
 def test_blueprint_structure_and_optional_lock():
     data = load_blueprint_data()
     text = load_blueprint_text()
-    assert data["blueprint"]["name"] == "Door & Lock Monitor V1.0"
+    assert data["blueprint"]["name"] == "Door & Lock Monitor V1.0.1"
     assert data["mode"] == "parallel"
     assert data["blueprint"]["input"]["lock_entity"]["default"] == []
     assert data["blueprint"]["input"]["lock_entity"]["selector"]["entity"]["multiple"] is False
@@ -485,7 +485,8 @@ def test_unlock_then_open_is_grouped():
     assert messages(unlock) == ["Záhradná brána: otvorené a odomknuté."]
     assert unlock[0]["delayed"] == 10
     opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 3, T0 + 13)
-    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    assert opened["sent"] == []
+    assert [item["message"] for item in sim.sent] == ["Záhradná brána: otvorené a odomknuté."]
 
 
 def test_close_then_lock_is_grouped():
@@ -560,7 +561,7 @@ def test_new_unlock_starts_new_passage_window():
 
 
 def test_disabled_passage_window_notifies_door_events():
-    sim = MonitorSim(passage_minutes=0)
+    sim = MonitorSim(group_seconds=0, passage_minutes=0)
     sim.fire(LOCK, "locked", "unlocked", at=T0)
     opened = sim.fire(DOOR, "off", "on", at=T0 + 20)
     assert messages(opened) == ["Záhradná brána: otvorené a odomknuté."]
@@ -683,7 +684,7 @@ def test_rapid_related_events_keep_only_resulting_notification():
     first = sim.fire(LOCK, "locked", "unlocked", at=T0, during_delay=during_delay)
     second = sim.decision_run("door_open", DOOR, "off", "on", T0 + 1, T0 + 11)
     assert messages(first) == ["Záhradná brána: otvorené a odomknuté."]
-    assert second["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    assert second["sent"] == []
 
 
 def test_notification_services_are_normalized_and_one_failure_does_not_stop_others():
@@ -723,9 +724,9 @@ def test_b01_unlock_open_close_keeps_initial_notification():
     opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 8, T0 + 18)
     closed = sim.decision_run("door_close", DOOR, "on", "off", T0 + 16, T0 + 26)
     assert unlock["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
-    assert opened["sent"][0]["message"] == "Záhradná brána: zatvorené, ale odomknuté."
+    assert opened["sent"] == []
     assert closed["sent"] == []
-    assert unlock["sent"][0]["message"] in [item["message"] for item in sim.sent]
+    assert [item["message"] for item in sim.sent] == ["Záhradná brána: otvorené a odomknuté."]
 
 
 def test_b01_suppressed_door_event_does_not_cancel_unlock():
@@ -865,7 +866,7 @@ def test_b05_concurrent_unlock_and_open_are_deterministic():
     unlock = sim.decision_run("lock_unlocked", LOCK, "locked", "unlocked", T0, T0 + 10)
     opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
     assert unlock["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
-    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    assert opened["sent"] == []
     text = load_blueprint_text()
     assert "+ 0.01" not in text
     assert "trigger.to_state.last_changed" in text
@@ -919,7 +920,7 @@ def test_b09_standalone_door_uses_trigger_event_not_later_state():
 
 
 def test_group_seconds_zero_does_not_suppress_same_timestamp_door_event():
-    sim = MonitorSim(group_seconds=0)
+    sim = MonitorSim(group_seconds=0, passage_minutes=0)
     sim.set_state(LOCK, "unlocked", T0)
     sim.set_state(DOOR, "on", T0)
     opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0)

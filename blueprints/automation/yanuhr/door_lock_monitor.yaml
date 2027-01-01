@@ -1,10 +1,10 @@
-# Door & Lock Monitor V1.0. HA 2024.10.0+.
+# Door & Lock Monitor V1.0.1. HA 2024.10.0+.
 # Jedna inštancia = jedny dvere alebo brána a najviac jeden voliteľný zámok.
 # Iba monitorovanie a notifikácie. Žiadne helpery, polling ani ovládanie zámku.
 # last_changed zámku je praktický odhad okna voľného prechodu, nie presná história odomknutí.
 
 blueprint:
-  name: Door & Lock Monitor V1.0
+  name: Door & Lock Monitor V1.0.1
   description: >
     Monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok.
     Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí,
@@ -289,7 +289,7 @@ actions:
            and (passage_minutes | int(0) > 0)
            and lock_state == 'unlocked'
            and run_id in ['door_open', 'door_close']
-           and (((trigger_ts | float(0)) - (lock_changed | float(0))) > (group_seconds | int(0)))
+           and (((trigger_ts | float(0)) - (lock_changed | float(0))) >= 0)
            and (((trigger_ts | float(0)) - (lock_changed | float(0))) < ((passage_minutes | int(0)) * 60))
            and not (door_state == 'on' and lock_state == 'locked') }}
       message_text: >-

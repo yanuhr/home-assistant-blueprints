@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1**, **Automatické riadenie odvlhčovača V1.1.0**, **Upozornenie na výmenu filtra V7.1.0** a **Door & Lock Monitor V1.0.0**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1**, **Automatické riadenie odvlhčovača V1.1.0**, **Upozornenie na výmenu filtra V7.1.0** a **Door & Lock Monitor V1.0.1**.
 
 ## Princíp projektu
 
@@ -95,9 +95,9 @@ https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automat
 
 #### Door & Lock Monitor
 
-- **Názov:** Door & Lock Monitor V1.0
+- **Názov:** Door & Lock Monitor V1.0.1
 - **Účel:** Monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok. Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí, odomknutí, zaseknutí a voliteľne o nedostupnosti. Zámok neovláda.
-- **Verzia:** 1.0.0
+- **Verzia:** 1.0.1
 - **Minimálna verzia Home Assistant:** 2024.10.0
 - **Produkčný blueprint:** [`blueprints/automation/yanuhr/door_lock_monitor.yaml`](blueprints/automation/yanuhr/door_lock_monitor.yaml)
 - **Dokumentácia:** [`docs/door_lock_monitor.md`](docs/door_lock_monitor.md)
@@ -187,7 +187,7 @@ adaptive-shading-v3.2.1
 battery-monitor-v6.1.0
 humidity-dehumidifier-v1.1.0
 replace-filter-air-purifier-v7.1.0
-door-lock-monitor-v1.0.0
+door-lock-monitor-v1.0.1
 ```
 
 Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
