@@ -1,4 +1,4 @@
-"""Offline regression tests for Battery Monitor V6.
+"""Offline regression tests for Battery Monitor V6.1.
 
 These tests evaluate the real blueprint Jinja templates.
 Live Home Assistant runtime is not executed.
@@ -36,6 +36,7 @@ def test_blueprint_inputs_defaults_and_simplicity():
     data = load_blueprint_data(text)
     inputs = data["blueprint"]["input"]
     assert data["blueprint"]["name"].startswith("Battery Monitor v6")
+    assert "v6.1" in data["blueprint"]["name"]
     assert data["blueprint"]["homeassistant"]["min_version"] == "2024.10.0"
     for key in (
         "battery_sensors",
@@ -376,3 +377,129 @@ def test_yaml_size_is_compact():
     lines = text.count("\n") + (0 if text.endswith("\n") else 1)
     assert 250 <= lines <= 420
     assert len(text) < 16000
+
+
+def test_b01_nan_infinity_negative_and_non_numeric_are_unreliable():
+    own_id = "battery_monitor_automation_battery_monitor_a"
+    for state in ("nan", "NaN", "inf", "-inf", "infinity", "-3", "abc"):
+        sim = make_sim(
+            monitoring_mode="manual",
+            sensors=["sensor.ok", "sensor.bad"],
+            notify_services=[],
+        )
+        sim.add_sensor("sensor.ok", 80, friendly_name="OK", device_id="ok", device_name="OK")
+        sim.add_sensor("sensor.bad", state, friendly_name="Bad")
+        sim.persistent[own_id] = {"title": "Slabá batéria", "message": "stará"}
+        result = sim.run_actions()
+        assert result["low_labels"] == []
+        assert result["message_text"] == ""
+        assert result["eval_reliable"] is False
+        assert result["send_summary"] is False
+        assert result["dismiss_persistent"] is False
+        assert own_id in sim.persistent
+        assert sim.sent == []
+
+
+def test_b02_empty_automatic_discovery_is_not_all_ok():
+    sim = make_sim(monitoring_mode="automatic", sensors=[], notify_services=[])
+    sim.add_sensor("sensor.lock_voltage", 2.8, device_class="voltage", unit="V", friendly_name="Napätie")
+    sim.add_sensor("sensor.temp", 21, device_class="temperature", unit="°C", friendly_name="Teplota")
+    own_id = "battery_monitor_automation_battery_monitor_a"
+    sim.persistent[own_id] = {"title": "Slabá batéria", "message": "stará"}
+    result = sim.run_actions()
+    assert result["battery_eval"]["monitored"] == 0
+    assert result["eval_reliable"] is False
+    assert result["message_text"] == ""
+    assert result["send_summary"] is False
+    assert result["dismiss_persistent"] is False
+    assert sim.sent == []
+    assert own_id in sim.persistent
+
+
+def test_b03_cleanup_stale_persistent_without_shared_or_legacy_ids():
+    own_id = "battery_monitor_automation_battery_monitor_a"
+    other_id = "battery_monitor_automation_battery_monitor_b"
+
+    mobile = make_sim(
+        monitoring_mode="manual",
+        sensors=["sensor.a"],
+        notify_services=["notify.mobile_app_phone"],
+    )
+    mobile.add_sensor("sensor.a", 9, friendly_name="A", device_id="a", device_name="A")
+    mobile.persistent[own_id] = {"title": "Slabá batéria", "message": "stará"}
+    mobile.persistent[other_id] = {"title": "Slabá batéria", "message": "iná"}
+    mobile.persistent["battery_low"] = {"title": "Legacy", "message": "legacy"}
+    mobile_result = mobile.run_actions()
+    assert mobile_result["send_mobile"] is True
+    assert mobile_result["dismiss_persistent"] is True
+    assert own_id not in mobile.persistent
+    assert other_id in mobile.persistent
+    assert "battery_low" in mobile.persistent
+
+    fallback_off = make_sim(
+        monitoring_mode="manual",
+        sensors=["sensor.a"],
+        notify_services=[],
+        use_persistent_fallback=False,
+    )
+    fallback_off.add_sensor("sensor.a", 9, friendly_name="A", device_id="a", device_name="A")
+    fallback_off.persistent[own_id] = {"title": "Slabá batéria", "message": "stará"}
+    fallback_off.persistent["battery_low"] = {"title": "Legacy", "message": "legacy"}
+    off_result = fallback_off.run_actions()
+    assert off_result["send_persistent"] is False
+    assert off_result["dismiss_persistent"] is True
+    assert own_id not in fallback_off.persistent
+    assert "battery_low" in fallback_off.persistent
+
+    missing = make_sim(monitoring_mode="manual", sensors=["sensor.a"])
+    missing.this_entity_id = None
+    missing.add_sensor("sensor.a", 9, friendly_name="A", device_id="a", device_name="A")
+    missing.persistent["battery_monitor_unknown"] = {"title": "Shared", "message": "shared"}
+    missing.persistent["battery_low"] = {"title": "Legacy", "message": "legacy"}
+    missing_result = missing.run_actions()
+    assert missing_result["persistent_notification_id"] == ""
+    assert missing_result["send_persistent"] is False
+    assert missing_result["dismiss_persistent"] is False
+    assert "battery_monitor_unknown" not in missing.persistent or missing.persistent["battery_monitor_unknown"]["message"] == "shared"
+    assert "battery_low" in missing.persistent
+    assert "battery_monitor_unknown" in missing.persistent
+
+
+def test_b04_room_name_must_be_a_separate_token():
+    sim = make_sim(monitoring_mode="manual", sensors=["sensor.switch", "sensor.kitchen"])
+    sim.add_sensor(
+        "sensor.switch",
+        11,
+        friendly_name="Switch",
+        device_id="sw",
+        device_name="Switch",
+        area="IT",
+    )
+    sim.add_sensor(
+        "sensor.kitchen",
+        12,
+        friendly_name="Kuchyňa senzor",
+        device_id="kit",
+        device_name="Kuchyňa senzor",
+        area="Kuchyňa",
+    )
+    result = sim.evaluate()
+    labels = labels_of(result)
+    assert "IT – Switch" in labels
+    assert "Switch" not in labels
+    assert "Kuchyňa senzor" in labels
+    assert "Kuchyňa – Kuchyňa senzor" not in labels
+
+
+def test_b05_automatic_discovery_handles_missing_attributes():
+    sim = make_sim(monitoring_mode="automatic", sensors=[], notify_services=["notify.mobile_app_phone"])
+    sim.add_sensor("sensor.lock_battery", 9, friendly_name="Zámok", device_id="lock", device_name="Zámok")
+    sim.add_sensor("sensor.plain", 40, device_class=None, unit=None, friendly_name="Plain")
+    sim.add_sensor("sensor.no_unit", 8, device_class="battery", unit=None, friendly_name="Bez jednotky")
+    sim.add_sensor("sensor.no_class", 7, device_class=None, unit="%", friendly_name="Bez triedy")
+    sim.entities["sensor.empty_attrs"] = {"state": "5", "attributes": {}}
+    result = sim.evaluate()
+    assert result["battery_eval"]["monitored"] == 1
+    assert labels_of(result) == ["Zámok"]
+    assert result["message_text"] == "Zámok (9%)"
+    assert result["eval_reliable"] is True

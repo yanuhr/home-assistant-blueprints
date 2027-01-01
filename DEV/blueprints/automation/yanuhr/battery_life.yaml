@@ -1,10 +1,7 @@
-# Battery Monitor V6 — denná súhrnná kontrola batérií.
-# Jednoduchý snapshot: výber senzorov, filtrovanie, zoradenie, jedno odoslanie.
-# Bez helperov, histórie a okamžitých upozornení.
-# Minimálna verzia HA: 2024.10.0.
+# Battery Monitor V6.1 — denná kontrola batérií. HA 2024.10.0+.
 
 blueprint:
-  name: Battery Monitor v6 – Simple iOS Daily
+  name: Battery Monitor v6.1 – Simple iOS Daily
   description: >
     Raz denne skontroluje batérie a na iPhone pošle jednu súhrnnú notifikáciu
     so zariadeniami na limite alebo pod ním.
@@ -128,8 +125,9 @@ actions:
         {{- services | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
 
       persistent_notification_id: >-
-        {%- set eid = this.entity_id if this is defined and this.entity_id else 'unknown' -%}
-        {{- 'battery_monitor_' ~ (eid | string | replace('.', '_')) -}}
+        {%- if this is defined and this.entity_id | default('', true) | string | trim -%}
+          {{- 'battery_monitor_' ~ (this.entity_id | string | replace('.', '_')) -}}
+        {%- endif -%}
 
       battery_eval: >-
         {%- set mode = (monitoring_mode | default('manual') | string | trim | lower) -%}
@@ -147,8 +145,9 @@ actions:
         {%- if mode == 'automatic' -%}
           {%- for st in states.sensor -%}
             {%- set ent = st.entity_id -%}
-            {%- set dclass = st.attributes.device_class | default('', true) | string | trim | lower -%}
-            {%- set unit = st.attributes.unit_of_measurement | default('', true) | string | trim -%}
+            {%- set attrs = st.attributes if st.attributes is mapping else {} -%}
+            {%- set dclass = attrs.get('device_class') | default('', true) | string | trim | lower -%}
+            {%- set unit = attrs.get('unit_of_measurement') | default('', true) | string | trim -%}
             {%- if dclass == 'battery' and unit == '%' and ent not in excluded.ids and ent not in resolved.ids -%}
               {%- set resolved.ids = resolved.ids + [ent] -%}
             {%- endif -%}
@@ -162,6 +161,9 @@ actions:
           {%- endfor -%}
         {%- endif -%}
         {%- set ns = namespace(items=[], reliable=true, device_ids=[]) -%}
+        {%- if mode == 'automatic' and resolved.ids | length == 0 -%}
+          {%- set ns.reliable = false -%}
+        {%- endif -%}
         {%- for ent in resolved.ids -%}
           {%- set did = device_id(ent) -%}
           {%- if did -%}
@@ -174,8 +176,8 @@ actions:
           {%- if norm in ['', 'unknown', 'unavailable', 'none', 'null'] -%}
             {%- set ns.reliable = false -%}
           {%- else -%}
-            {%- set lvl = norm | float(-1) -%}
-            {%- if lvl < 0 or lvl > 100 -%}
+            {%- set lvl = norm | float(none) -%}
+            {%- if lvl is not number or lvl != lvl or lvl < 0 or lvl > 100 -%}
               {%- set ns.reliable = false -%}
             {%- elif lvl <= limit_pct -%}
               {%- set did = device_id(ent) -%}
@@ -189,7 +191,9 @@ actions:
               {%- set ar_len = ar_s | length -%}
               {%- set name_low = name_s | lower -%}
               {%- set row = namespace(room=false, label=name_s) -%}
-              {%- if ar_len > 0 and (ar_s | lower) in name_low -%}
+              {%- set name_tok = ' ' ~ (name_low | regex_replace('[\\s\\-–—:_/,.;|()]+', ' ') | trim) ~ ' ' -%}
+              {%- set room_tok = ' ' ~ ((ar_s | lower) | regex_replace('[\\s\\-–—:_/,.;|()]+', ' ') | trim) ~ ' ' -%}
+              {%- if ar_len > 0 and room_tok in name_tok -%}
                 {%- set row.room = true -%}
               {%- endif -%}
               {%- set row.label = name_s if (row.room or ar_len == 0) else (ar_s ~ ' – ' ~ name_s) -%}
@@ -318,7 +322,7 @@ actions:
                             message: "{{ message_text }}"
               - conditions:
                   - condition: template
-                    value_template: "{{ use_persistent_fallback | bool(false) }}"
+                    value_template: "{{ (use_persistent_fallback | bool(false)) and (persistent_notification_id | length > 0) }}"
                 sequence:
                   - continue_on_error: true
                     action: persistent_notification.create
@@ -326,13 +330,11 @@ actions:
                       notification_id: "{{ persistent_notification_id }}"
                       title: "{{ notify_title }}"
                       message: "{{ message_text }}"
+  - choose:
       - conditions:
           - condition: template
             value_template: >-
-              {{
-                (message_text | length == 0)
-                and (eval_reliable | bool(false))
-              }}
+              {{ (persistent_notification_id | length > 0) and ((((message_text | length) == 0) and (eval_reliable | bool(false))) or (((message_text | length) > 0) and ((notify_services_filtered | length > 0) or (not (use_persistent_fallback | bool(false)))))) }}
         sequence:
           - continue_on_error: true
             action: persistent_notification.dismiss

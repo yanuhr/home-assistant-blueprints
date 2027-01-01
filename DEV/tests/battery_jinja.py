@@ -1,4 +1,4 @@
-"""Evaluate the real Battery Monitor V6 YAML Jinja templates."""
+"""Evaluate the real Battery Monitor V6.1 YAML Jinja templates."""
 from __future__ import annotations
 
 import ast
@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 import yaml
-from jinja2 import BaseLoader, Environment, StrictUndefined
+from jinja2 import BaseLoader, Environment, StrictUndefined, Undefined
 
 ROOT = Path(__file__).resolve().parents[1]
 BLUEPRINT = ROOT / "blueprints" / "automation" / "yanuhr" / "battery_life.yaml"
@@ -29,12 +29,19 @@ def load_blueprint_data(text: str | None = None) -> dict:
 
 
 def ha_float(value, default=0):
+    if isinstance(value, Undefined):
+        value = None
     try:
         if value is None or value == "":
-            return float(default)
+            raise ValueError("empty")
         return float(value)
     except (TypeError, ValueError):
-        return float(default)
+        if default is None or isinstance(default, Undefined):
+            return None
+        try:
+            return float(default)
+        except (TypeError, ValueError):
+            return default
 
 
 def ha_int(value, default=0):
@@ -60,6 +67,8 @@ def ha_bool(value, default=False):
 
 
 def ha_default(value, default="", boolean=False):
+    if isinstance(value, Undefined):
+        return default
     if boolean:
         return default if value in (False, None, "", []) else value
     return default if value in (None, "") else value
@@ -197,9 +206,10 @@ class BatterySim:
             "device_id": self.device_id,
             "device_attr": self.device_attr,
             "area_name": self.area_name,
-            "this": {"entity_id": self.this_entity_id},
             "none": None,
         }
+        if self.this_entity_id:
+            ctx["this"] = {"entity_id": self.this_entity_id}
         if extra:
             ctx.update(extra)
         return ctx
@@ -256,6 +266,7 @@ class BatterySim:
     def run_actions(self) -> dict:
         result = self.evaluate()
         self.sent = []
+        nid = result["persistent_notification_id"]
         if result["send_summary"]:
             if result["send_mobile"]:
                 for service in result["notify_services_filtered"]:
@@ -271,14 +282,13 @@ class BatterySim:
                         )
                     except RuntimeError:
                         continue
-            elif result["send_persistent"]:
-                nid = result["persistent_notification_id"]
+            elif result["send_persistent"] and nid:
                 self.persistent[nid] = {
                     "title": result["notify_title"],
                     "message": result["message_text"],
                 }
-        elif result["dismiss_persistent"]:
-            self.persistent.pop(result["persistent_notification_id"], None)
+        if result["dismiss_persistent"] and nid:
+            self.persistent.pop(nid, None)
         return result
 
 
@@ -288,6 +298,7 @@ def load_templates() -> dict:
     variables = data["actions"][0]["variables"]
     choose = data["actions"][1]["choose"]
     mobile_choose = choose[0]["sequence"][0]["choose"]
+    dismiss_choose = data["actions"][2]["choose"]
     return {
         "notify_services_filtered": variables["notify_services_filtered"],
         "persistent_notification_id": variables["persistent_notification_id"],
@@ -299,7 +310,7 @@ def load_templates() -> dict:
         "send_summary": choose[0]["conditions"][0]["value_template"],
         "send_mobile": mobile_choose[0]["conditions"][0]["value_template"],
         "send_persistent": mobile_choose[1]["conditions"][0]["value_template"],
-        "dismiss_persistent": choose[1]["conditions"][0]["value_template"],
+        "dismiss_persistent": dismiss_choose[0]["conditions"][0]["value_template"],
         "text": text,
         "data": data,
     }
