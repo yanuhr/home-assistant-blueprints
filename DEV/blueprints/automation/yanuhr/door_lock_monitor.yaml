@@ -1,48 +1,63 @@
-# Door & Lock Monitor V1.0.1. HA 2024.10.0+.
-# Jedna inštancia = jedny dvere alebo brána a najviac jeden voliteľný zámok.
-# Iba monitorovanie a notifikácie. Žiadne helpery, polling ani ovládanie zámku.
+# Door & Lock Monitor V2.0. HA 2026.12.0+.
+# Jedna automatizácia pre ľubovoľný počet dverí, brán a voliteľných zámkov.
+# Udalosť → identifikácia páru → rozhodnutie → notifikácia.
+# Iba monitorovanie. Žiadne helpery, polling, ovládanie zámku ani globálny stav dverí.
 # last_changed zámku je praktický odhad okna voľného prechodu, nie presná história odomknutí.
+# Migrácia z V1.0.1: vytvorte jednu novú automatizáciu z tohto blueprintu, presuňte
+# existujúce páry do door_config a pôvodné samostatné automatizácie vypnite.
 
 blueprint:
-  name: Door & Lock Monitor V1.0.1
+  name: Door & Lock Monitor V2.0
   description: >
-    Monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok.
-    Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí,
-    odomknutí, zaseknutí a voliteľne o nedostupnosti.
+    Monitoruje všetky nakonfigurované dvere, brány a voliteľné smart zámky
+    v jednej automatizácii. Každý pár sa spracúva nezávisle a posiela krátke
+    slovenské notifikácie o otvorení, zatvorení, zamknutí, odomknutí,
+    zaseknutí a voliteľne o nedostupnosti.
 
-    Súvisiace zmeny dverí a zámku zoskupí do jednej notifikácie.
-    Po odomknutí môže na obmedzený čas potlačiť bežné otvorenia a zatvorenia.
-    Zámok nikdy automaticky nezamyká ani neodomyká.
+    Súvisiace zmeny jedného páru zoskupí do jednej notifikácie.
+    Po odomknutí môže na obmedzený čas potlačiť bežné otvorenia a zatvorenia
+    iba toho istého páru. Zámok nikdy automaticky nezamyká ani neodomyká.
+
+    Migrácia z V1.0.1: vytvorte jednu novú automatizáciu, do door_config
+    pridajte doterajšie páry a pôvodné samostatné automatizácie vypnite.
   domain: automation
   homeassistant:
-    min_version: 2024.10.0
+    min_version: 2026.12.0
 
   input:
-    door_name:
-      name: Názov dverí alebo brány
-      description: Názov použitý v notifikáciách, napríklad Záhradná brána.
-      selector:
-        text: {}
-
-    door_sensor:
-      name: Senzor dverí
+    door_config:
+      name: Dvere, brány a zámky
       description: >
-        Kontaktný binary_sensor dverí, garáže alebo brány.
-        Stav on znamená otvorené, off znamená zatvorené.
-      selector:
-        entity:
-          filter:
-            - domain: binary_sensor
-
-    lock_entity:
-      name: Smart zámok
-      description: Najviac jeden voliteľný zámok. Ak ostane prázdny, sledujú sa iba dvere alebo brána.
+        Pridajte ľubovoľný počet párov. Každý pár má názov, kontaktný senzor
+        a voliteľný smart zámok. Senzor nemusí mať device_class door.
       default: []
       selector:
-        entity:
-          multiple: false
-          filter:
-            - domain: lock
+        object:
+          multiple: true
+          label_field: name
+          description_field: door_sensor
+          fields:
+            name:
+              label: Názov dverí alebo brány
+              required: true
+              selector:
+                text: {}
+            door_sensor:
+              label: Senzor dverí
+              required: true
+              selector:
+                entity:
+                  multiple: false
+                  filter:
+                    - domain: binary_sensor
+            lock_entity:
+              label: Smart zámok
+              required: false
+              selector:
+                entity:
+                  multiple: false
+                  filter:
+                    - domain: lock
 
     notification_services:
       name: Notifikačné služby
@@ -94,147 +109,145 @@ blueprint:
           unit_of_measurement: s
           mode: box
 
+trigger_variables:
+  door_config: !input door_config
+  watched_entities: >-
+    {%- set ns = namespace(ids=[]) -%}
+    {%- set items = door_config if (door_config is iterable and door_config is not string and door_config is not mapping) else [] -%}
+    {%- for item in items -%}
+      {%- if item is mapping -%}
+        {%- set sensor = (item.door_sensor | default('', true) | string | trim) -%}
+        {%- if sensor | length > 0 and sensor not in ['none', 'None', 'null'] -%}
+          {%- set ns.ids = ns.ids + [sensor] -%}
+        {%- endif -%}
+        {%- set raw_lock = item.lock_entity | default('', true) -%}
+        {%- set lock = (raw_lock | string | trim) if raw_lock is string else '' -%}
+        {%- if lock | length > 0 and lock not in ['none', 'None', 'null'] -%}
+          {%- set ns.ids = ns.ids + [lock] -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.ids | unique | list }}
+
 triggers:
-  - trigger: state
-    entity_id: !input door_sensor
-    from: "off"
-    to: "on"
-    id: door_open
+  - trigger: event
+    event_type: state_changed
+    id: state_changed
 
-  - trigger: state
-    entity_id: !input door_sensor
-    from: "on"
-    to: "off"
-    id: door_close
-
-  - trigger: state
-    entity_id: !input lock_entity
-    to: locked
-    not_from:
-      - unavailable
-      - unknown
-    id: lock_locked
-
-  - trigger: state
-    entity_id: !input lock_entity
-    to: unlocked
-    not_from:
-      - unavailable
-      - unknown
-      - open
-      - opening
-    id: lock_unlocked
-
-  - trigger: state
-    entity_id: !input lock_entity
-    to: jammed
-    not_from: jammed
-    id: lock_jammed
-
-  - trigger: state
-    entity_id: !input door_sensor
-    to: unavailable
-    not_from: unavailable
-    for:
-      seconds: !input unavailable_seconds
-    id: door_unavailable
-
-  - trigger: state
-    entity_id: !input lock_entity
-    to: unavailable
-    not_from: unavailable
-    for:
-      seconds: !input unavailable_seconds
-    id: lock_unavailable
-
-  - trigger: state
-    entity_id: !input door_sensor
-    from: unavailable
-    to:
-      - "on"
-      - "off"
-    id: door_restored
-
-  - trigger: state
-    entity_id: !input lock_entity
-    from: unavailable
-    to:
-      - locked
-      - unlocked
-    id: lock_restored
+conditions:
+  - condition: template
+    value_template: >-
+      {%- set data = trigger.event.data
+            if trigger is defined and trigger is not none
+               and trigger.event is defined and trigger.event is not none
+               and trigger.event.data is defined
+            else none -%}
+      {%- set old = data.old_state if data is not none and data.old_state is defined else none -%}
+      {%- set new = data.new_state if data is not none and data.new_state is defined else none -%}
+      {%- set entity = (data.entity_id | string | trim) if data is not none and data.entity_id is defined else '' -%}
+      {{ data is not none
+         and old is not none
+         and new is not none
+         and entity in watched_entities
+         and (old.state | string) != (new.state | string) }}
 
 variables:
-  door_name: !input door_name
-  door_sensor: !input door_sensor
-  lock_entity: !input lock_entity
+  door_config: !input door_config
   notify_services: !input notification_services
   group_seconds: !input group_seconds
   passage_minutes: !input passage_minutes
   notify_unavailable: !input notify_unavailable
   unavailable_seconds: !input unavailable_seconds
 
-# parallel: zaseknutie sa nestratí počas čakania na zoskupenie
+# parallel: čakanie alebo zoskupenie jedného páru nesmie blokovať ostatné
 mode: parallel
-max: 10
+max: 20
 
 actions:
   - variables:
-      run_id: >-
-        {%- if trigger is defined and trigger is not none and trigger.id is defined and trigger.id | string | trim not in ['', 'none', 'None'] -%}
-          {{- trigger.id | string | trim -}}
-        {%- else -%}
-          manual
-        {%- endif -%}
+      event_data: >-
+        {{ trigger.event.data if trigger is defined and trigger is not none and trigger.event is defined and trigger.event is not none else none }}
+      trigger_entity: >-
+        {{ event_data.entity_id | string | trim if event_data is not none and event_data.entity_id is defined else '' }}
+      from_state_obj: >-
+        {{ event_data.old_state if event_data is not none and event_data.old_state is defined else none }}
+      to_state_obj: >-
+        {{ event_data.new_state if event_data is not none and event_data.new_state is defined else none }}
+      from_state: "{{ from_state_obj.state | string | lower if from_state_obj is not none else '' }}"
+      to_state: "{{ to_state_obj.state | string | lower if to_state_obj is not none else '' }}"
+      trigger_ts: "{{ as_timestamp(to_state_obj.last_changed, 0) if to_state_obj is not none else 0 }}"
+      from_changed: "{{ as_timestamp(from_state_obj.last_changed, 0) if from_state_obj is not none else 0 }}"
 
+      pair_matches: >-
+        {%- set ns = namespace(items=[]) -%}
+        {%- set items = door_config if (door_config is iterable and door_config is not string and door_config is not mapping) else [] -%}
+        {%- for item in items -%}
+          {%- if item is mapping -%}
+            {%- set sensor = (item.door_sensor | default('', true) | string | trim) -%}
+            {%- set raw_lock = item.lock_entity | default('', true) -%}
+            {%- set lock = (raw_lock | string | trim) if raw_lock is string else '' -%}
+            {%- if lock in ['none', 'None', 'null'] -%}
+              {%- set lock = '' -%}
+            {%- endif -%}
+            {%- if trigger_entity | length > 0 and (trigger_entity == sensor or (lock | length > 0 and trigger_entity == lock)) -%}
+              {%- set ns.items = ns.items + [{'name': (item.name | default('Dvere', true) | string | trim), 'door_sensor': sensor, 'lock_entity': lock}] -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.items }}
+
+      door_name: "{{ pair_matches[0].name if pair_matches | length == 1 else '' }}"
+      door_sensor: "{{ pair_matches[0].door_sensor if pair_matches | length == 1 else '' }}"
       lock_id: >-
-        {%- set raw = lock_entity -%}
-        {%- if raw is string -%}
-          {{- raw | trim -}}
-        {%- elif raw is iterable and raw is not mapping and raw | length > 0 -%}
-          {{- raw | first | string | trim -}}
+        {%- set candidate = pair_matches[0].lock_entity if pair_matches | length == 1 else '' -%}
+        {%- set ns = namespace(count=0) -%}
+        {%- set items = door_config if (door_config is iterable and door_config is not string and door_config is not mapping) else [] -%}
+        {%- for item in items -%}
+          {%- if item is mapping and candidate | length > 0 -%}
+            {%- set raw_lock = item.lock_entity | default('', true) -%}
+            {%- set lock = (raw_lock | string | trim) if raw_lock is string else '' -%}
+            {%- if lock == candidate -%}
+              {%- set ns.count = ns.count + 1 -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ candidate if ns.count == 1 else '' }}
+
+      run_id: >-
+        {%- set entity = trigger_entity -%}
+        {%- set sensor = door_sensor -%}
+        {%- set lock = lock_id -%}
+        {%- if entity == sensor and to_state == 'unavailable' and from_state != 'unavailable' -%}
+          door_unavailable
+        {%- elif entity == lock and lock | length > 0 and to_state == 'unavailable' and from_state != 'unavailable' -%}
+          lock_unavailable
+        {%- elif entity == sensor and from_state == 'unavailable' and to_state in ['on', 'off'] -%}
+          door_restored
+        {%- elif entity == lock and lock | length > 0 and from_state == 'unavailable' and to_state in ['locked', 'unlocked'] -%}
+          lock_restored
+        {%- elif entity == sensor and from_state == 'off' and to_state == 'on' -%}
+          door_open
+        {%- elif entity == sensor and from_state == 'on' and to_state == 'off' -%}
+          door_close
+        {%- elif entity == lock and lock | length > 0 and to_state == 'jammed' and from_state != 'jammed' -%}
+          lock_jammed
+        {%- elif entity == lock and lock | length > 0 and to_state == 'locked' and from_state not in ['unavailable', 'unknown'] -%}
+          lock_locked
+        {%- elif entity == lock and lock | length > 0 and to_state == 'unlocked' and from_state not in ['unavailable', 'unknown', 'open', 'opening'] -%}
+          lock_unlocked
+        {%- else -%}
+          ignored
         {%- endif -%}
 
       notify_services_filtered: >-
         {%- set list = [notify_services] if (notify_services is string) else (notify_services if (notify_services is iterable) else []) -%}
         {{- list | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
 
-      trigger_ts: >-
-        {%- if trigger is defined and trigger is not none and trigger.to_state is defined and trigger.to_state is not none -%}
-          {{- as_timestamp(trigger.to_state.last_changed, 0) -}}
-        {%- else -%}
-          0
-        {%- endif -%}
-
-      trigger_entity: >-
-        {%- if trigger is defined and trigger is not none and trigger.entity_id is defined and trigger.entity_id is not none -%}
-          {{- trigger.entity_id | string | trim -}}
-        {%- else -%}
-          {{ '' }}
-        {%- endif -%}
-
   - if:
       - condition: template
-        value_template: "{{ run_id in ['manual', ''] or (notify_services_filtered | length == 0) }}"
+        value_template: "{{ (pair_matches | length != 1) or (notify_services_filtered | length == 0) or run_id == 'ignored' }}"
     then:
-      - stop: "Žiadna udalosť alebo notifikačná služba"
-
-  - if:
-      - condition: template
-        value_template: >-
-          {{ trigger is not none
-             and (trigger.from_state is not defined or trigger.from_state is none) }}
-    then:
-      - stop: "Prvá registrácia entity bez predchádzajúceho stavu"
-
-  - if:
-      - condition: template
-        value_template: >-
-          {{ (trigger_entity | length > 0)
-             and (lock_id | length > 0)
-             and trigger_entity.startswith('lock.')
-             and trigger_entity != lock_id }}
-    then:
-      - stop: "Udalosť patrí inému zámku"
+      - stop: "Cudzia, duplicitná alebo neklasifikovaná udalosť"
 
   - if:
       - condition: template
@@ -248,17 +261,26 @@ actions:
           {{ run_id in ['door_restored', 'lock_restored']
              and (
                not (notify_unavailable | bool(false))
-               or (
-                 trigger.from_state is defined
-                 and trigger.from_state is not none
-                 and trigger.to_state is defined
-                 and trigger.to_state is not none
-                 and (as_timestamp(trigger.to_state.last_changed, 0) - as_timestamp(trigger.from_state.last_changed, 0))
-                     < (unavailable_seconds | int(120))
-               )
+               or ((trigger_ts | float(0) - from_changed | float(0)) < (unavailable_seconds | int(120)))
              ) }}
     then:
       - stop: "Krátky výpadok bez potvrdenej nedostupnosti"
+
+  - if:
+      - condition: template
+        value_template: "{{ run_id in ['door_unavailable', 'lock_unavailable'] }}"
+    then:
+      - delay:
+          seconds: "{{ unavailable_seconds | int(120) }}"
+      - if:
+          - condition: template
+            value_template: >-
+              {{ states(trigger_entity) | string | lower != 'unavailable'
+                 or states[trigger_entity] is none
+                 or (as_timestamp(states[trigger_entity].last_changed, 0) != (trigger_ts | float(0)))
+                 or ((as_timestamp(now(), 0) - (trigger_ts | float(0))) < (unavailable_seconds | int(120))) }}
+        then:
+          - stop: "Nedostupnosť nebola súvislá alebo už skončila"
 
   - if:
       - condition: template
@@ -271,12 +293,7 @@ actions:
       door_state: "{{ states(door_sensor) | string | lower }}"
       lock_state: "{{ states(lock_id) | string | lower if (lock_id | length > 0) else '' }}"
       lock_changed: "{{ as_timestamp(states[lock_id].last_changed, 0) if (lock_id | length > 0) and states[lock_id] is not none else 0 }}"
-      event_door: >-
-        {%- if trigger is defined and trigger is not none and trigger.to_state is defined and trigger.to_state is not none -%}
-          {{- trigger.to_state.state | string | lower -}}
-        {%- else -%}
-          {{ '' }}
-        {%- endif -%}
+      event_door: "{{ to_state }}"
       group_door: >-
         {{ (group_seconds | int(0) > 0)
            and run_id == 'door_close'
