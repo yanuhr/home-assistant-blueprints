@@ -1,6 +1,7 @@
-"""Offline specification simulator for adaptive_shading V2.1.
+"""Offline specification simulator for adaptive_shading V2.2.
 
 Mirrors the scan-loop controller. This is not a Home Assistant runtime.
+Internal state exists only for the current controller run.
 """
 from __future__ import annotations
 
@@ -65,8 +66,10 @@ class Config:
     window_settle_s: int = 30
     notify_gap_s: int = 5 * 60
     cover_settle_s: int = 60
+    retry_interval_s: int = 45
+    max_evening_attempts: int = 3
+    evening_timeout_s: int = 150
     notification_services: list[str] = field(default_factory=lambda: ["notify.phone"])
-    helper_max: int = 255
 
 
 @dataclass
@@ -102,7 +105,6 @@ class AdaptiveShadingSim:
         self.cover_fail: set[str] = set()
         self.cover_delay: dict[str, str] = {}
         self.sun_available = True
-        self.helper_raw = ""
         self._init_state()
         for room in cfg.rooms:
             self.states.setdefault(room.cover, "open")
@@ -121,8 +123,7 @@ class AdaptiveShadingSim:
         self.bright_since: float | None = None
         self.notify_since: float | None = None
         self.night_dark_since: float | None = None
-        self.pending: set[str] = set()
-        self.done: set[str] = set()
+        self.evening_tasks: dict[str, dict] = {}
         self.hold: set[str] = set()
         self.pre_sent: set[str] = set()
         self.fin_sent: set[str] = set()
@@ -132,11 +133,19 @@ class AdaptiveShadingSim:
         self.last_auto: dict[str, tuple[float, str]] = {}
         self.deferred: dict[str, dict] = {}
         self.issued: dict[str, dict] = {}
-        self.night_close_started = False
+        self.night_started = False
         self.final_due_at: float | None = None
         self.evening_safe = False
+        self.day_hold_auto = False
         self.started = False
-        self.persist_blob = ""
+
+    @property
+    def pending(self) -> set[str]:
+        return {cover for cover, task in self.evening_tasks.items() if task.get("st") == "pending"}
+
+    @property
+    def done(self) -> set[str]:
+        return {cover for cover, task in self.evening_tasks.items() if task.get("st") == "done"}
 
     def day_base(self) -> float:
         return int(self.now // 86400) * 86400
@@ -169,106 +178,16 @@ class AdaptiveShadingSim:
             return "DUSK"
         return "DAY"
 
-    def persist_state(self) -> str:
-        blob = {
-            "v": 2,
-            "c": self.cycle_id,
-            "m": self.op_mode,
-            "ph": self.light_phase,
-            "P": sorted(self.pending),
-            "D": sorted(self.done),
-            "H": sorted(self.hold),
-            "pre": sorted(self.pre_sent),
-            "fin": sorted(self.fin_sent),
-            "pt": self.pre_sent_at or 0,
-            "ns": 1 if self.night_close_started else 0,
-            "fd": self.final_due_at or 0,
-        }
-        import json
-
-        raw = json.dumps(blob, separators=(",", ":"), ensure_ascii=False)
-        if len(raw) > self.cfg.helper_max:
-            return ""
-        return raw
-
-    def parse_helper(self, raw: str) -> dict | None:
-        import json
-
-        if not raw or len(raw) > self.cfg.helper_max:
-            return None
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, dict) or data.get("v") != 2:
-            return None
-        if data.get("m") not in {"DAY", "DUSK", "NIGHT"} or not data.get("c"):
-            return None
-        return data
-
-    def start_controller(self, restore: dict | None = None, helper_raw: str | None = None) -> None:
-        parsed = restore
-        if helper_raw is not None:
-            parsed = self.parse_helper(helper_raw)
-        if parsed and parsed.get("c", parsed.get("cycle_id", self.current_cycle())) == self.current_cycle():
-            self._restore(parsed)
-            self.evening_safe = False
-        else:
-            self.op_mode = self.reconstruct_mode()
-            self.light_phase = "neutral"
-            self.hold.clear()
-            self.pending.clear()
-            self.done.clear()
-            self.pre_sent.clear()
-            self.fin_sent.clear()
-            self.pre_sent_at = None
-            self.night_close_started = False
-            self.final_due_at = None
-            self.evening_safe = self.op_mode in {"DUSK", "NIGHT"}
+    def start_controller(self) -> None:
+        self._init_state()
+        self.op_mode = self.reconstruct_mode()
+        self.light_phase = "neutral"
+        self.evening_safe = self.op_mode in {"DUSK", "NIGHT"}
+        self.day_hold_auto = self.op_mode == "DAY"
         self.cycle_id = self.current_cycle()
         self.prev_covers = {r.cover: self.states.get(r.cover, "unknown") for r in self.cfg.rooms}
-        self.dark_since = None
-        self.bright_since = None
-        self.notify_since = None
-        self.night_dark_since = None
-        self.deferred.clear()
-        self.issued.clear()
         self.started = True
         self.tick(issue_commands=False)
-
-    def snapshot(self) -> dict:
-        return {
-            "v": 2,
-            "c": self.cycle_id,
-            "op_mode": self.op_mode,
-            "light_phase": self.light_phase,
-            "pending": set(self.pending),
-            "done": set(self.done),
-            "hold": set(self.hold),
-            "pre_sent": set(self.pre_sent),
-            "fin_sent": set(self.fin_sent),
-            "pre_sent_at": self.pre_sent_at,
-            "night_close_started": self.night_close_started,
-            "last_auto": deepcopy(self.last_auto),
-            "final_due_at": self.final_due_at,
-        }
-
-    def _restore(self, data: dict) -> None:
-        self.op_mode = data.get("op_mode", data.get("m", "DAY"))
-        self.light_phase = data.get("light_phase", data.get("ph", "neutral"))
-        pending = data.get("pending", data.get("P", []))
-        done = data.get("done", data.get("D", []))
-        hold = data.get("hold", data.get("H", []))
-        self.pending = set(pending)
-        self.done = set(done)
-        self.hold = set(hold)
-        self.pre_sent = set(data.get("pre_sent", data.get("pre", [])))
-        self.fin_sent = set(data.get("fin_sent", data.get("fin", [])))
-        self.pre_sent_at = data.get("pre_sent_at", data.get("pt"))
-        self.night_close_started = bool(data.get("night_close_started", data.get("ns", 0)))
-        self.last_auto = deepcopy(data.get("last_auto", {}))
-        self.final_due_at = data.get("final_due_at", data.get("fd") or None)
-        self.cycle_id = data.get("c", data.get("cycle_id", self.current_cycle()))
 
     def set_lux(self, value: Any) -> None:
         self.states["sensor.lux"] = str(value) if value is not None else "unavailable"
@@ -311,6 +230,17 @@ class AdaptiveShadingSim:
                 return room
         return None
 
+    def _task(self, cover: str) -> dict | None:
+        return self.evening_tasks.get(cover)
+
+    def _set_task(self, cover: str, status: str, attempts: int, issued_at: float) -> None:
+        self.evening_tasks[cover] = {
+            "st": status,
+            "n": attempts,
+            "at": issued_at,
+            "c": self.cycle_id,
+        }
+
     def _detect_manual(self) -> None:
         for room in self.cfg.rooms:
             current = self.states.get(room.cover, "unknown")
@@ -323,12 +253,13 @@ class AdaptiveShadingSim:
             if current != previous and cover_is_open(current) and not cover_is_open(previous):
                 if not commanded_open:
                     self.hold.add(room.cover)
-                    if self.op_mode == "NIGHT":
-                        self.pending.discard(room.cover)
-                        self.done.add(room.cover)
-            if current == "closed" and room.cover in self.pending:
-                self.pending.discard(room.cover)
-                self.done.add(room.cover)
+                    task = self._task(room.cover)
+                    if self.op_mode == "NIGHT" and task and task.get("st") in {"pending", "issued"}:
+                        self._set_task(room.cover, "done", task.get("n", 0), task.get("at", 0))
+            if current == "closed":
+                task = self._task(room.cover)
+                if self.op_mode == "NIGHT" and task and task.get("st") in {"pending", "issued"}:
+                    self._set_task(room.cover, "done", task.get("n", 0), task.get("at", 0))
             self.prev_covers[room.cover] = current
 
     def _update_timers(self) -> None:
@@ -337,7 +268,8 @@ class AdaptiveShadingSim:
             self.dark_since = None
             self.bright_since = None
             self.notify_since = None
-            self.night_dark_since = None
+            if self.op_mode != "NIGHT":
+                self.night_dark_since = None
             return
         if lux < self.cfg.lux_close:
             if self.dark_since is None:
@@ -398,7 +330,7 @@ class AdaptiveShadingSim:
         return names
 
     def _send(self, phase: str, windows: list[str], other: list[str] | None = None) -> None:
-        if not windows:
+        if not windows or self.evening_safe:
             return
         sent = self.pre_sent if phase == "pre" else self.fin_sent
         attempted = self.pre_attempted if phase == "pre" else self.fin_attempted
@@ -412,8 +344,10 @@ class AdaptiveShadingSim:
             )
             if ok:
                 sent.add(service)
-        if phase == "pre" and self.pre_sent and self.pre_sent_at is None:
+        if phase == "pre" and attempted and self.pre_sent_at is None:
             self.pre_sent_at = self.now
+            if not self.pre_sent:
+                self.pre_sent.update(attempted)
 
     def _cooldown_blocks(self, cover: str, direction: str) -> bool:
         last = self.last_auto.get(cover)
@@ -427,14 +361,25 @@ class AdaptiveShadingSim:
     def _window_allows_close(self, room: Room) -> bool:
         return window_status(room.window_sensor, self.states) in {"none", "closed"}
 
-    def _issue(self, room: Room, action: str, reason: str, ignore_cooldown: bool = False) -> bool:
+    def _window_settled(self, room: Room) -> bool:
+        if not room.window_sensor:
+            return True
+        if window_status(room.window_sensor, self.states) != "closed":
+            return False
+        return self.now - self.last_changed.get(room.window_sensor, self.now) >= self.cfg.window_settle_s
+
+    def _issue(self, room: Room, action: str, reason: str, ignore_cooldown: bool = False, check_settle: bool = False) -> bool:
         if self.evening_safe:
+            return False
+        if action == "open" and self.op_mode == "NIGHT":
             return False
         cover_state = self.states.get(room.cover, "unknown")
         if cover_state in INVALID:
             return False
         if action == "close":
             if not self._window_allows_close(room):
+                return False
+            if check_settle and not self._window_settled(room):
                 return False
             if cover_state in {"closed", "closing"}:
                 return False
@@ -450,17 +395,16 @@ class AdaptiveShadingSim:
             return False
         self.commands.append(Command(room.cover, action, room.name, reason))
         self.last_auto[room.cover] = (self.now, action)
-        self.issued[room.cover] = {"ts": self.now, "dir": action, "retries": 0}
+        self.issued[room.cover] = {"ts": self.now, "dir": action}
         if room.cover in self.cover_fail:
             return False
         target = "closed" if action == "close" else "open"
-        if room.cover in self.cover_delay or reason == "delay_motion":
+        if room.cover in self.cover_delay:
             self.states[room.cover] = "closing" if action == "close" else "opening"
-            self.cover_delay[room.cover] = target
         else:
             self.states[room.cover] = target
-        self.last_changed[room.cover] = self.now
-        self.prev_covers[room.cover] = self.states[room.cover]
+            self.last_changed[room.cover] = self.now
+            self.prev_covers[room.cover] = self.states[room.cover]
         self.deferred.pop(room.cover, None)
         return True
 
@@ -470,30 +414,12 @@ class AdaptiveShadingSim:
             state = self.states.get(cover, "unknown")
             reached = (item["dir"] == "close" and state == "closed") or (item["dir"] == "open" and state == "open")
             if reached:
-                if item["dir"] == "close":
-                    self.done.add(cover)
-                    self.pending.discard(cover)
                 finished.append(cover)
+                task = self._task(cover)
+                if item["dir"] == "close" and self.op_mode == "NIGHT" and task and task.get("st") in {"pending", "issued"}:
+                    self._set_task(cover, "done", task.get("n", 0), task.get("at", 0))
             elif state in INVALID:
                 continue
-            elif self.now - item["ts"] >= 45 and state not in {"opening", "closing"}:
-                room = self._room(cover)
-                phase_ok = (
-                    item["dir"] == "close" and self.op_mode == "DAY" and self.light_phase == "dark"
-                ) or (
-                    item["dir"] == "open" and self.op_mode in {"DAY", "DUSK"} and self.light_phase == "bright"
-                ) or (
-                    item["dir"] == "close" and self.op_mode == "NIGHT"
-                )
-                if (
-                    room
-                    and phase_ok
-                    and item.get("retries", 0) < 2
-                    and cover not in self.hold
-                    and not self.evening_safe
-                ):
-                    item["retries"] = item.get("retries", 0) + 1
-                    self._issue(room, item["dir"], "bounded_retry", ignore_cooldown=True)
         for cover in finished:
             self.issued.pop(cover, None)
 
@@ -525,46 +451,99 @@ class AdaptiveShadingSim:
         self.op_mode = "NIGHT"
         self.hold.clear()
         self.deferred.clear()
-        self.night_close_started = True
+        self.night_started = True
+        self.evening_tasks.clear()
         for room in self.cfg.rooms:
             cover = self.states.get(room.cover, "unknown")
             win = window_status(room.window_sensor, self.states)
             if cover_confirmed_closed(cover):
-                self.done.add(room.cover)
+                self._set_task(room.cover, "done", 0, self.now)
                 continue
-            if win == "open":
-                self.pending.add(room.cover)
+            if win in {"open", "unavailable"}:
+                self._set_task(room.cover, "pending", 0, 0)
                 continue
-            if win == "unavailable":
+            if cover in INVALID:
+                self._set_task(room.cover, "pending", 0, 0)
                 continue
+            self._set_task(room.cover, "issued", 1, self.now)
             self._issue(room, "close", "night_close", ignore_cooldown=True)
         settle_at = self.now + self.cfg.cover_settle_s
         if self.pre_sent_at is not None:
             settle_at = max(settle_at, self.pre_sent_at + self.cfg.notify_gap_s)
         self.final_due_at = settle_at
 
-    def _process_pending_windows(self) -> None:
-        if self.op_mode != "NIGHT" or self.evening_safe:
+    def _process_evening_tasks(self) -> None:
+        if self.op_mode != "NIGHT" or not self.night_started or self.evening_safe:
             return
         for room in self.cfg.rooms:
-            if room.cover not in self.pending or room.cover in self.done:
-                self.pending.discard(room.cover)
+            cover = room.cover
+            task = self._task(cover)
+            if task is None or task.get("c") != self.cycle_id:
+                win = window_status(room.window_sensor, self.states)
+                state = self.states.get(cover, "unknown")
+                if state == "closed":
+                    self._set_task(cover, "done", 0, self.now)
+                elif win != "closed" and room.window_sensor:
+                    self._set_task(cover, "pending", 0, 0)
+                else:
+                    self._set_task(cover, "pending", 0, 0)
+                task = self._task(cover)
+            if cover in self.hold:
                 continue
-            status = window_status(room.window_sensor, self.states)
-            if status != "closed":
+            state = self.states.get(cover, "unknown")
+            if task.get("st") == "pending":
+                if state == "closed":
+                    self._set_task(cover, "done", task.get("n", 0), self.now)
+                elif (
+                    self._window_settled(room)
+                    and state not in INVALID
+                    and state != "closing"
+                    and task.get("n", 0) < self.cfg.max_evening_attempts
+                ):
+                    self._set_task(cover, "issued", task.get("n", 0) + 1, self.now)
+                    self._issue(room, "close", "pending_window_close", ignore_cooldown=True, check_settle=True)
+                elif task.get("n", 0) >= self.cfg.max_evening_attempts:
+                    self._set_task(cover, "failed", task.get("n", 0), task.get("at", 0))
+            elif task.get("st") == "issued":
+                if state == "closed":
+                    self._set_task(cover, "done", task.get("n", 0), task.get("at", 0))
+                elif room.window_sensor and window_status(room.window_sensor, self.states) != "closed":
+                    self._set_task(cover, "pending", task.get("n", 0), task.get("at", 0))
+                elif (
+                    self._window_settled(room)
+                    and state not in {"closing", *INVALID}
+                    and self.now - task.get("at", 0) >= self.cfg.retry_interval_s
+                ):
+                    if task.get("n", 0) < self.cfg.max_evening_attempts:
+                        self._set_task(cover, "issued", task.get("n", 0) + 1, self.now)
+                        self._issue(room, "close", "evening_retry", ignore_cooldown=True, check_settle=bool(room.window_sensor))
+                    else:
+                        self._set_task(cover, "failed", task.get("n", 0), task.get("at", 0))
+
+    def _evening_busy(self) -> bool:
+        if self.op_mode != "NIGHT" or not self.night_started:
+            return False
+        for cover, task in self.evening_tasks.items():
+            if task.get("st") != "issued":
                 continue
-            closed_for = self.now - self.last_changed.get(room.window_sensor, self.now)
-            if closed_for < self.cfg.window_settle_s:
+            if self.states.get(cover) == "closed":
                 continue
-            cover = self.states.get(room.cover, "unknown")
-            if cover == "closed":
-                self.done.add(room.cover)
-                self.pending.discard(room.cover)
-                continue
-            if room.cover in self.hold:
-                self.pending.discard(room.cover)
-                continue
-            self._issue(room, "close", "pending_window_close", ignore_cooldown=True)
+            if self.now - task.get("at", 0) < self.cfg.evening_timeout_s:
+                return True
+        return False
+
+    def _init_day_phase(self) -> None:
+        if not self.day_hold_auto or self.op_mode != "DAY" or self.light_phase != "neutral":
+            return
+        lux = self.lux_value()
+        if lux is None:
+            return
+        if lux > self.cfg.lux_open:
+            self.light_phase = "bright"
+            self.day_hold_auto = False
+        elif lux < self.cfg.lux_close:
+            self.light_phase = "dark"
+            self.day_hold_auto = False
 
     def tick(self, issue_commands: bool = True) -> None:
         if not self.started:
@@ -579,38 +558,55 @@ class AdaptiveShadingSim:
         lux = self.lux_value()
         dusk = self.sun_available and self.now >= self.dusk_start_ts()
         cycle = self.current_cycle()
-        if hms >= self.cfg.morning:
-            self.cycle_id = cycle
 
-        if hms >= self.cfg.morning and not dusk and self.op_mode in {"NIGHT", "DUSK"}:
+        if hms >= self.cfg.morning and cycle != self.cycle_id:
+            self.cycle_id = cycle
             self.op_mode = "DAY"
             self.hold.clear()
-            self.pending.clear()
-            self.done.clear()
+            self.evening_tasks.clear()
             self.pre_sent.clear()
             self.fin_sent.clear()
             self.pre_attempted.clear()
             self.fin_attempted.clear()
             self.pre_sent_at = None
-            self.night_close_started = False
+            self.night_started = False
             self.final_due_at = None
             self.night_dark_since = None
             self.evening_safe = False
+            self.day_hold_auto = False
             self.deferred.clear()
+            self.issued.clear()
             self.light_phase = "neutral"
+
+        self._init_day_phase()
 
         if self.op_mode == "DAY" and hms >= self.cfg.morning and dusk:
             self.op_mode = "DUSK"
             self.hold.clear()
+            self.day_hold_auto = False
+            self.light_phase = "neutral"
             self.deferred.clear()
             if lux is not None and lux < self.cfg.lux_close:
                 self.night_dark_since = self.now
 
         need_pre = bool(self._relevant_open_windows()) and bool(self.cfg.notification_services)
-        if issue_commands and self.op_mode == "DUSK" and self._confirmed_notify() and not self.pre_sent and need_pre:
+        notify_can_precede = self.cfg.dusk_notify_lux >= self.cfg.lux_close
+        if (
+            issue_commands
+            and not self.evening_safe
+            and self.op_mode == "DUSK"
+            and self._confirmed_notify()
+            and not self.pre_attempted
+            and need_pre
+        ):
             self._send("pre", self._relevant_open_windows())
 
-        pre_ready = (not need_pre) or bool(self.pre_sent)
+        pre_ready = (
+            (not need_pre)
+            or bool(self.pre_attempted)
+            or (self._confirmed_night() and not notify_can_precede)
+            or (self._confirmed_night() and not self._confirmed_notify() and self.notify_since is None)
+        )
         if (
             issue_commands
             and not self.evening_safe
@@ -622,11 +618,13 @@ class AdaptiveShadingSim:
 
         if (
             issue_commands
+            and not self.evening_safe
             and self.op_mode == "NIGHT"
-            and self.night_close_started
+            and self.night_started
             and self.final_due_at is not None
             and self.now >= self.final_due_at
-            and not self.fin_sent
+            and not self.fin_attempted
+            and not self._evening_busy()
         ):
             windows = self._relevant_open_windows()
             other = self._other_close_failures()
@@ -635,7 +633,8 @@ class AdaptiveShadingSim:
             self.final_due_at = None
 
         if not issue_commands or lux is None:
-            self._process_pending_windows()
+            self._process_evening_tasks()
+            self._confirm_issued()
             self.prev_covers = {r.cover: self.states.get(r.cover, "unknown") for r in self.cfg.rooms}
             return
 
@@ -643,6 +642,7 @@ class AdaptiveShadingSim:
             if self._confirmed_dark() and self.light_phase != "dark":
                 self.light_phase = "dark"
                 self.hold.clear()
+                self.day_hold_auto = False
                 self.deferred.clear()
                 for room in self.cfg.rooms:
                     if room.cover in self.hold:
@@ -653,6 +653,7 @@ class AdaptiveShadingSim:
             elif self._confirmed_bright() and self.light_phase != "bright":
                 self.light_phase = "bright"
                 self.hold.clear()
+                self.day_hold_auto = False
                 self.deferred.clear()
                 for room in self.cfg.rooms:
                     self._issue(room, "open", "day_bright_transition")
@@ -671,9 +672,6 @@ class AdaptiveShadingSim:
         if not self.evening_safe and self.op_mode in {"DAY", "DUSK"}:
             self._retry_deferred()
 
-        self._process_pending_windows()
+        self._process_evening_tasks()
+        self._confirm_issued()
         self.prev_covers = {r.cover: self.states.get(r.cover, "unknown") for r in self.cfg.rooms}
-        blob = self.persist_state()
-        if blob and blob != self.persist_blob:
-            self.persist_blob = blob
-            self.helper_raw = blob

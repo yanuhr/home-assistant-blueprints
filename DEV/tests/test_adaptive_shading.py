@@ -1,15 +1,16 @@
-"""Offline validation for adaptive shading V2.1.
+"""Offline validation for adaptive shading V2.2.
 
 These tests are offline / syntactic. Live Home Assistant runtime is not executed.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import yaml
 
 from adaptive_shading_sim import AdaptiveShadingSim, Config, Room
-from jinja_controller import BLUEPRINT, JinjaController, extract_eval_template
+from jinja_controller import BLUEPRINT, JinjaController, extract_eval_template, load_blueprint_text
 
 
 ROOMS = [
@@ -39,6 +40,15 @@ def closes(sim):
 
 def opens(sim):
     return [c for c in sim.commands if c.action == "open"]
+
+
+def enter_night(sim, open_windows=None):
+    for sensor in open_windows or []:
+        sim.set_window(sensor, "on")
+    sim.now = sim.dusk_start_ts() + 60
+    sim.set_lux(100)
+    sim.tick()
+    sim.advance(16 * 60)
 
 
 def test_short_cloud_does_not_close():
@@ -225,10 +235,7 @@ def test_simultaneous_window_closes_are_independent():
 
 def test_manual_open_after_successful_night_close_is_not_repeated():
     sim = make_sim()
-    sim.now = sim.dusk_start_ts() + 60
-    sim.set_lux(100)
-    sim.tick()
-    sim.advance(16 * 60)
+    enter_night(sim)
     assert sim.states["cover.obyvacka"] == "closed"
     sim.set_cover("cover.obyvacka", "open", manual=True)
     sim.set_window("binary_sensor.okno_obyvacka", "on")
@@ -264,40 +271,6 @@ def test_unavailable_window_is_not_treated_as_closed():
     assert sim.states["cover.obyvacka"] == "open"
 
 
-def test_restart_day_dusk_night_and_morning_restore():
-    sim = make_sim()
-    snap = sim.snapshot()
-    sim.start_controller(restore=snap)
-    assert sim.op_mode == "DAY"
-    assert closes(sim) == []
-
-    sim.now = sim.dusk_start_ts() + 120
-    sim.set_lux(1400)
-    sim.tick()
-    assert sim.op_mode == "DUSK"
-    snap = sim.snapshot()
-    sim.start_controller(restore=snap)
-    assert sim.op_mode == "DUSK"
-    assert closes(sim) == []
-
-    sim.set_lux(100)
-    sim.advance(16 * 60)
-    assert sim.op_mode == "NIGHT"
-    snap = sim.snapshot()
-    sim.start_controller(restore=snap)
-    assert sim.op_mode == "NIGHT"
-    sim.set_lux(2000)
-    sim.advance(20 * 60)
-    assert opens(sim) == []
-
-    overnight = (24 * 3600 - sim.now) + 7.5 * 3600
-    sim.advance(overnight)
-    sim.set_lux(1200)
-    sim.advance(15 * 60)
-    assert sim.op_mode == "DAY"
-    assert sim.states["cover.obyvacka"] == "open"
-
-
 def test_no_notification_without_open_windows():
     sim = make_sim()
     sim.now = sim.dusk_start_ts() + 60
@@ -308,7 +281,7 @@ def test_no_notification_without_open_windows():
     assert sim.op_mode == "NIGHT"
 
 
-def test_blueprint_keeps_legacy_inputs_and_drops_sunset_block():
+def test_blueprint_keeps_legacy_inputs_and_has_no_helpers():
     class Loader(yaml.SafeLoader):
         pass
 
@@ -322,9 +295,14 @@ def test_blueprint_keeps_legacy_inputs_and_drops_sunset_block():
     assert data["mode"] == "single"
     assert "before: sunset" not in text
     assert "BEGIN_EVAL" in text and "END_EVAL" in text
-    assert "from_json" not in extract_eval_template() or "last_auto is mapping" in text
+    assert "BEGIN_BOOT" in text and "BEGIN_CLOSE_OK" in text
+    assert "state_helper" not in text
+    assert "input_text" not in text
+    assert "persist" not in text
+    assert "from_json" not in extract_eval_template()
     assert inputs["day_section"]["input"]["lux_close_threshold"]["default"] == 600
     assert inputs["day_section"]["input"]["lux_open_threshold"]["default"] == 800
+    assert "state_helper" not in inputs.get("advanced_section", {}).get("input", {})
 
 
 def test_dusk_mode_change_ignores_day_cooldown():
@@ -348,9 +326,7 @@ def test_b01_jinja_native_types_survive_repeated_scans():
     third = ctl.scan()
     assert second["op_mode"] == "DAY"
     assert third["commands"] == []
-    ctl.vars["last_auto"] = '{"cover.obyvacka": {"ts": 1, "dir": "open"}}'
-    fourth = ctl.scan()
-    assert isinstance(fourth["last_auto"], dict)
+    assert isinstance(third["evening_tasks"], dict)
 
 
 def test_b02_independent_room_cooldowns_and_open_window():
@@ -370,10 +346,7 @@ def test_b02_independent_room_cooldowns_and_open_window():
 def test_b03_short_window_reopen_between_scans_uses_last_changed():
     sim = make_sim()
     sim.set_window("binary_sensor.okno_obyvacka", "on")
-    sim.now = sim.dusk_start_ts() + 60
-    sim.set_lux(100)
-    sim.tick()
-    sim.advance(16 * 60)
+    enter_night(sim)
     sim.set_window("binary_sensor.okno_obyvacka", "off")
     sim.now += 20
     sim.set_window("binary_sensor.okno_obyvacka", "on")
@@ -396,26 +369,12 @@ def test_b04_restart_without_helper_does_not_infer_pending_or_night_from_covers(
     sim.start_controller()
     assert sim.op_mode == "DUSK"
     assert sim.pending == set()
+    assert sim.evening_safe is True
     sim.set_cover("cover.obyvacka", "open", manual=True)
     sim.advance(20 * 60)
     assert sim.states["cover.obyvacka"] == "open"
     assert sim.states["cover.spalna"] == "open"
-
-
-def test_b04_stale_helper_after_long_outage_is_rejected():
-    sim = make_sim()
-    raw = '{"v":2,"c":"cycle--3","m":"NIGHT","ph":"dark","P":[],"D":[],"H":[],"pre":[],"fin":[],"pt":0,"ns":1,"fd":0}'
-    sim.start_controller(helper_raw=raw)
-    assert sim.op_mode == "DAY"
-    assert sim.evening_safe is False
-
-
-def test_b04_corrupt_helper_is_rejected():
-    sim = make_sim()
-    sim.start_controller(helper_raw="{not-json")
-    assert sim.parse_helper("{not-json") is None
-    sim.start_controller(helper_raw='{"v":1,"m":"NIGHT"}')
-    assert sim.op_mode == "DAY"
+    assert sim.notifications == []
 
 
 def test_b04_morning_reset_from_dusk_and_midnight():
@@ -469,7 +428,7 @@ def test_b06_pre_notification_precedes_night_when_already_dark():
     assert sim.op_mode == "NIGHT"
 
 
-def test_b07_closing_is_not_done_and_failed_move_retries_bounded():
+def test_b07_closing_is_not_evening_done_and_day_has_no_general_retry():
     sim = make_sim()
     sim.cover_delay["cover.obyvacka"] = "closed"
     sim.set_lux(400)
@@ -479,27 +438,15 @@ def test_b07_closing_is_not_done_and_failed_move_retries_bounded():
     assert "cover.obyvacka" not in sim.done
     sim.advance(20)
     assert sim.states["cover.obyvacka"] == "closed"
-    assert "cover.obyvacka" in sim.done
+    assert "cover.obyvacka" not in sim.done
     sim.cover_delay.clear()
     sim.cover_fail.add("cover.spalna")
     sim.states["cover.spalna"] = "open"
     sim._issue(sim.cfg.rooms[1], "close", "day_dark_transition")
-    retries_before = len([c for c in sim.commands if c.reason == "bounded_retry"])
+    retries_before = len([c for c in sim.commands if c.reason in {"bounded_retry", "evening_retry"}])
     sim.advance(50)
-    retries_after = len([c for c in sim.commands if c.reason == "bounded_retry"])
-    assert retries_after - retries_before <= 2
-
-
-def test_b08_persist_uses_cover_ids_and_capacity():
-    sim = make_sim()
-    sim.pending.add("cover.obyvacka")
-    blob = sim.persist_state()
-    assert "cover.obyvacka" in blob
-    assert "Obývčka" not in blob
-    sim.cfg.helper_max = 20
-    assert sim.persist_state() == ""
-    sim.cfg.helper_max = 255
-    assert sim.parse_helper('{"v":2,"c":"cycle-0","m":"DAY"}')["m"] == "DAY"
+    retries_after = len([c for c in sim.commands if c.reason in {"bounded_retry", "evening_retry"}])
+    assert retries_after == retries_before
 
 
 def test_b09_dusk_open_respects_cooldown():
@@ -552,3 +499,290 @@ def test_jinja_scan_template_renders():
     result = ctl.scan()
     assert "commands" in result
     assert BLUEPRINT.exists()
+
+
+def test_b11_stale_open_retry_is_not_issued_in_night():
+    sim = make_sim()
+    enter_night(sim)
+    sim.states["cover.obyvacka"] = "closed"
+    sim.issued["cover.obyvacka"] = {"ts": sim.now - 50, "dir": "open"}
+    sim.commands.clear()
+    sim.advance(10)
+    assert opens(sim) == []
+    assert all(c.action != "open" for c in sim.commands)
+
+    ctl = JinjaController(ROOMS)
+    ctl.vars["op_mode"] = "NIGHT"
+    ctl.vars["night_started"] = True
+    ctl.vars["evening_safe"] = False
+    ctl.vars["issued"] = {"cover.obyvacka": {"ts": ctl.ts - 50, "dir": "open"}}
+    ctl.set_state("cover.obyvacka", "closed")
+    result = ctl.scan()
+    assert all(cmd["action"] != "open" for cmd in result["commands"])
+
+
+def test_b12_unresponsive_pending_cover_is_not_commanded_every_scan():
+    sim = make_sim()
+    enter_night(sim, ["binary_sensor.okno_obyvacka"])
+    sim.cover_fail.add("cover.obyvacka")
+    sim.set_window("binary_sensor.okno_obyvacka", "off")
+    sim.advance(30)
+    first = [c for c in closes(sim) if c.cover == "cover.obyvacka"]
+    assert len(first) == 1
+    sim.advance(20)
+    second = [c for c in closes(sim) if c.cover == "cover.obyvacka"]
+    assert len(second) == 1
+
+
+def test_b12_evening_attempts_are_bounded():
+    sim = make_sim()
+    enter_night(sim, ["binary_sensor.okno_obyvacka"])
+    sim.cover_fail.add("cover.obyvacka")
+    sim.set_window("binary_sensor.okno_obyvacka", "off")
+    sim.advance(30)
+    sim.advance(45)
+    sim.advance(45)
+    sim.advance(45)
+    attempts = [c for c in closes(sim) if c.cover == "cover.obyvacka"]
+    assert 1 <= len(attempts) <= 3
+    sim.advance(60)
+    later = [c for c in closes(sim) if c.cover == "cover.obyvacka"]
+    assert len(later) == len(attempts)
+    assert sim.evening_tasks["cover.obyvacka"]["st"] == "failed"
+
+
+def test_b13_day_close_does_not_block_evening_pending_close():
+    sim = make_sim()
+    sim.set_lux(400)
+    sim.advance(15 * 60)
+    assert sim.states["cover.obyvacka"] == "closed"
+    assert "cover.obyvacka" not in sim.done
+    sim.set_lux(1200)
+    sim.advance(15 * 60)
+    sim.advance(30 * 60)
+    assert sim.states["cover.obyvacka"] == "open"
+    sim.set_window("binary_sensor.okno_obyvacka", "on")
+    enter_night(sim)
+    assert sim.op_mode == "NIGHT"
+    assert "cover.obyvacka" in sim.pending
+    sim.set_window("binary_sensor.okno_obyvacka", "off")
+    sim.advance(30)
+    assert sim.states["cover.obyvacka"] == "closed"
+    assert "cover.obyvacka" in sim.done
+
+
+def test_b12_manual_open_cancels_evening_retry():
+    sim = make_sim()
+    enter_night(sim)
+    sim.cover_fail.add("cover.obyvacka")
+    sim.evening_tasks["cover.obyvacka"] = {"st": "issued", "n": 1, "at": sim.now - 50, "c": sim.cycle_id}
+    sim.set_cover("cover.obyvacka", "open", manual=True)
+    sim.commands.clear()
+    sim.advance(50)
+    assert [c for c in closes(sim) if c.cover == "cover.obyvacka"] == []
+
+
+def test_b14_sun_outage_at_20_does_not_leave_night():
+    sim = make_sim()
+    enter_night(sim)
+    assert sim.op_mode == "NIGHT"
+    sim.now = 20 * 3600
+    sim.sun_available = False
+    sim.set_lux(50)
+    sim.tick()
+    assert sim.op_mode == "NIGHT"
+    sim.advance(10 * 60)
+    assert sim.op_mode == "NIGHT"
+    assert opens(sim) == []
+
+    ctl = JinjaController(ROOMS)
+    ctl.ts = datetime(2026, 6, 1, 20, 0, 0).timestamp()
+    ctl.vars["op_mode"] = "NIGHT"
+    ctl.vars["cycle_id"] = "2026-06-01"
+    ctl.vars["night_started"] = True
+    ctl.sun_available = False
+    result = ctl.scan()
+    assert result["op_mode"] == "NIGHT"
+
+
+def test_restart_day_does_not_force_covers():
+    sim = make_sim()
+    sim.states["cover.obyvacka"] = "closed"
+    sim.states["cover.spalna"] = "closed"
+    sim.start_controller()
+    assert sim.op_mode == "DAY"
+    assert sim.light_phase == "bright"
+    assert closes(sim) == []
+    assert opens(sim) == []
+    sim.advance(60)
+    assert sim.states["cover.obyvacka"] == "closed"
+    assert opens(sim) == []
+
+
+def test_restart_dusk_and_night_keep_positions_until_morning():
+    sim = make_sim()
+    sim.now = sim.dusk_start_ts() + 120
+    sim.set_lux(1400)
+    sim.start_controller()
+    assert sim.op_mode == "DUSK"
+    assert sim.evening_safe is True
+    sim.set_lux(100)
+    sim.advance(20 * 60)
+    assert closes(sim) == []
+    assert sim.notifications == []
+
+    sim.now = 21 * 3600
+    sim.states["cover.obyvacka"] = "open"
+    sim.start_controller()
+    assert sim.op_mode in {"DUSK", "NIGHT"}
+    assert sim.evening_safe is True
+    sim.advance(20 * 60)
+    assert sim.states["cover.obyvacka"] == "open"
+    assert sim.notifications == []
+
+    overnight = (24 * 3600 - sim.now) + 7.5 * 3600
+    sim.advance(overnight)
+    assert sim.op_mode == "DAY"
+    assert sim.evening_safe is False
+    sim.set_lux(1200)
+    sim.advance(15 * 60)
+    sim.advance(30 * 60)
+    assert sim.states["cover.obyvacka"] == "open"
+
+
+def test_start_before_morning_is_conservative_until_morning():
+    sim = make_sim()
+    sim.now = 2 * 3600
+    sim.states["cover.obyvacka"] = "closed"
+    sim.start_controller()
+    assert sim.op_mode == "NIGHT"
+    assert sim.evening_safe is True
+    sim.set_lux(2000)
+    sim.advance(60)
+    assert opens(sim) == []
+    sim.now = 7.5 * 3600
+    sim.tick()
+    assert sim.op_mode == "DAY"
+    sim.set_lux(1200)
+    sim.advance(15 * 60)
+    assert sim.states["cover.obyvacka"] == "open"
+
+
+def test_evening_safe_sends_no_misleading_notifications():
+    sim = make_sim()
+    sim.now = sim.dusk_start_ts() + 60
+    sim.set_window("binary_sensor.okno_obyvacka", "on")
+    sim.set_lux(100)
+    sim.start_controller()
+    sim.advance(20 * 60)
+    assert sim.notifications == []
+    assert sim.evening_safe is True
+
+
+def test_window_opens_between_plan_and_issue():
+    ctl = JinjaController(ROOMS)
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+    cmd = {
+        "cover": "cover.obyvacka",
+        "action": "close",
+        "window_sensor": "binary_sensor.okno_obyvacka",
+        "require_window_closed": True,
+        "check_settle": False,
+        "cycle": ctl.vars["cycle_id"],
+    }
+    ctl.vars["op_mode"] = "NIGHT"
+    assert ctl.command_gate(cmd)["close_ok"] is True
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    gate = ctl.command_gate(cmd)
+    assert gate["win_ok"] is False
+    assert gate["close_ok"] is False
+
+
+def test_short_window_reopen_between_retry_attempts():
+    sim = make_sim()
+    enter_night(sim, ["binary_sensor.okno_obyvacka"])
+    sim.cover_fail.add("cover.obyvacka")
+    sim.set_window("binary_sensor.okno_obyvacka", "off")
+    sim.advance(30)
+    assert len([c for c in closes(sim) if c.cover == "cover.obyvacka"]) == 1
+    sim.now += 20
+    sim.set_window("binary_sensor.okno_obyvacka", "on")
+    sim.now += 2
+    sim.set_window("binary_sensor.okno_obyvacka", "off")
+    sim.tick()
+    sim.advance(20)
+    assert len([c for c in closes(sim) if c.cover == "cover.obyvacka"]) == 1
+    sim.advance(40)
+    later = [c for c in closes(sim) if c.cover == "cover.obyvacka"]
+    assert 1 <= len(later) <= 2
+
+
+def test_jinja_boot_and_execution_templates():
+    ctl = JinjaController(ROOMS)
+    ctl.ts = datetime(2026, 6, 1, 2, 0, 0).timestamp()
+    boot = ctl.boot()
+    assert boot["op_mode"] == "NIGHT"
+    assert boot["evening_safe"] is True
+    ctl.ts = datetime(2026, 6, 1, 10, 0, 0).timestamp()
+    boot = ctl.boot()
+    assert boot["op_mode"] == "DAY"
+    ctl.ts = datetime(2026, 6, 1, 17, 0, 0).timestamp()
+    boot = ctl.boot()
+    assert boot["op_mode"] == "DUSK"
+    text = load_blueprint_text()
+    assert "BEGIN_WIN_OK" in text and "BEGIN_OPEN_OK" in text
+    ctl.vars["op_mode"] = "NIGHT"
+    open_cmd = {
+        "cover": "cover.obyvacka",
+        "action": "open",
+        "window_sensor": "",
+        "require_window_closed": False,
+        "check_settle": False,
+        "cycle": ctl.vars["cycle_id"],
+    }
+    ctl.set_state("cover.obyvacka", "closed")
+    assert ctl.command_gate(open_cmd)["open_ok"] is False
+
+
+def test_no_notification_services_still_activates_night():
+    sim = make_sim(notification_services=[])
+    sim.set_window("binary_sensor.okno_obyvacka", "on")
+    sim.now = sim.dusk_start_ts() + 60
+    sim.set_lux(100)
+    sim.tick()
+    sim.advance(16 * 60)
+    assert sim.op_mode == "NIGHT"
+    assert sim.notifications == []
+    assert sim.states["cover.spalna"] == "closed"
+
+
+def test_invalid_notify_threshold_does_not_block_night():
+    sim = make_sim(dusk_notify_lux=100, lux_close=600)
+    sim.set_window("binary_sensor.okno_obyvacka", "on")
+    sim.now = sim.dusk_start_ts() + 60
+    sim.set_lux(400)
+    sim.tick()
+    sim.advance(16 * 60)
+    assert sim.op_mode == "NIGHT"
+    assert sim.states["cover.spalna"] == "closed"
+
+
+def test_jinja_pending_retry_does_not_reset_attempts():
+    ctl = JinjaController(ROOMS)
+    ctl.vars["op_mode"] = "NIGHT"
+    ctl.vars["night_started"] = True
+    ctl.vars["evening_safe"] = False
+    ctl.vars["evening_tasks"] = {
+        "cover.obyvacka": {"st": "pending", "n": 0, "at": 0, "c": ctl.vars["cycle_id"]},
+        "cover.spalna": {"st": "done", "n": 1, "at": ctl.ts, "c": ctl.vars["cycle_id"]},
+    }
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+    ctl.changed["binary_sensor.okno_obyvacka"] = ctl.ts - 40
+    first = ctl.scan()
+    pending_cmds = [c for c in first["commands"] if c["cover"] == "cover.obyvacka"]
+    assert len(pending_cmds) == 1
+    assert first["evening_tasks"]["cover.obyvacka"]["n"] == 1
+    ctl.ts += 5
+    second = ctl.scan()
+    assert [c for c in second["commands"] if c["cover"] == "cover.obyvacka"] == []
+    assert second["evening_tasks"]["cover.obyvacka"]["n"] == 1

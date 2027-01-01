@@ -1,8 +1,7 @@
-"""Evaluate the real adaptive_shading YAML Jinja scan with HA-like native types."""
+"""Evaluate the real adaptive_shading YAML Jinja templates with HA-like native types."""
 from __future__ import annotations
 
 import ast
-import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -21,22 +20,30 @@ class Loader(yaml.SafeLoader):
 Loader.add_constructor("!input", lambda loader, node: loader.construct_scalar(node))
 
 
-def extract_eval_template(text: str | None = None) -> str:
-    text = text if text is not None else BLUEPRINT.read_text(encoding="utf-8")
-    start = text.index("{# BEGIN_EVAL #}") + len("{# BEGIN_EVAL #}")
-    end = text.index("{# END_EVAL #}")
-    block = text[start:end]
+def extract_marked(text: str, start: str, end: str) -> str:
+    begin = text.index(start) + len(start)
+    finish = text.index(end)
+    block = text[begin:finish]
     lines = block.splitlines()
     indents = [len(line) - len(line.lstrip(" ")) for line in lines if line.strip()]
     mi = min(indents) if indents else 0
     return "\n".join(line[mi:] if len(line) >= mi else line for line in lines)
 
 
+def extract_eval_template(text: str | None = None) -> str:
+    text = text if text is not None else BLUEPRINT.read_text(encoding="utf-8")
+    return extract_marked(text, "{# BEGIN_EVAL #}", "{# END_EVAL #}")
+
+
+def load_blueprint_text() -> str:
+    return BLUEPRINT.read_text(encoding="utf-8")
+
+
 class StateObj:
     def __init__(self, entity_id: str, state: str, last_changed: float):
         self.entity_id = entity_id
         self.state = state
-        self.last_changed = datetime.fromtimestamp(last_changed)
+        self.last_changed = last_changed
 
     def __str__(self) -> str:
         return self.state
@@ -70,16 +77,23 @@ class Clock:
 
 class JinjaController:
     def __init__(self, rooms, notify=None):
-        self.tpl = Environment(loader=BaseLoader(), undefined=StrictUndefined).from_string(
-            extract_eval_template()
-        )
+        text = load_blueprint_text()
+        env = Environment(loader=BaseLoader(), undefined=StrictUndefined)
+        self.env = env
         self.env_filters()
-        self.ts = 10 * 3600.0
-        self.sunset = datetime.fromtimestamp(self.ts).replace(hour=18, minute=0, second=0)
+        self.tpl = env.from_string(extract_eval_template(text))
+        self.boot_cycle_tpl = env.from_string(extract_marked(text, "{# BEGIN_BOOT #}", "{# END_BOOT #}"))
+        self.boot_mode_tpl = env.from_string(extract_marked(text, "{# BEGIN_MODE #}", "{# END_MODE #}"))
+        self.win_ok_tpl = env.from_string(extract_marked(text, "{# BEGIN_WIN_OK #}", "{# END_WIN_OK #}"))
+        self.settle_ok_tpl = env.from_string(extract_marked(text, "{# BEGIN_SETTLE_OK #}", "{# END_SETTLE_OK #}"))
+        self.close_ok_tpl = env.from_string(extract_marked(text, "{# BEGIN_CLOSE_OK #}", "{# END_CLOSE_OK #}"))
+        self.open_ok_tpl = env.from_string(extract_marked(text, "{# BEGIN_OPEN_OK #}", "{# END_OPEN_OK #}"))
+        self.ts = datetime(2026, 6, 1, 10, 0, 0).timestamp()
         self.entities: dict[str, str] = {"sensor.lux": "1200", "sun.sun": "above_horizon"}
         self.changed: dict[str, float] = {}
         self.rooms = rooms
-        self.notify_list = notify or ["notify.phone"]
+        self.notify_list = notify if notify is not None else ["notify.phone"]
+        self.sun_available = True
         for room in rooms:
             self.entities.setdefault(room["cover"], "open")
             if room.get("window_sensor"):
@@ -87,9 +101,7 @@ class JinjaController:
         self.vars = self.base_vars()
 
     def env_filters(self) -> None:
-        env = self.tpl.environment
-        env.filters["from_json"] = lambda value: json.loads(value) if isinstance(value, str) else value
-        env.filters["to_json"] = lambda value: json.dumps(value, ensure_ascii=False)
+        env = self.env
         env.tests["mapping"] = lambda value: isinstance(value, dict)
         env.tests["iterable"] = lambda value: hasattr(value, "__iter__")
         env.tests["string"] = lambda value: isinstance(value, str)
@@ -102,20 +114,19 @@ class JinjaController:
             "bright_since": 0,
             "notify_since": 0,
             "night_dark_since": 0,
-            "pending": [],
-            "done": [],
             "hold": [],
             "pre_sent": [],
             "fin_sent": [],
             "pre_sent_at": 0,
-            "night_close_started": False,
+            "night_started": False,
             "final_due_at": 0,
             "last_auto": {},
             "prev_covers": {},
-            "pending_closed": {},
             "deferred": {},
             "issued": {},
+            "evening_tasks": {},
             "evening_safe": False,
+            "day_hold_auto": False,
             "cycle_id": datetime.fromtimestamp(self.ts).strftime("%Y-%m-%d"),
             "allow_commands": True,
             "lux_sensor_id": "sensor.lux",
@@ -133,6 +144,9 @@ class JinjaController:
             "notify_gap_s": 300,
             "window_settle_s": 30,
             "cover_settle_s": 60,
+            "retry_interval_s": 45,
+            "max_evening_attempts": 3,
+            "evening_timeout_s": 150,
         }
 
     def states(self, entity_id: str) -> str:
@@ -140,6 +154,8 @@ class JinjaController:
 
     def state_attr(self, entity_id: str, attr: str):
         if entity_id == "sun.sun" and attr == "next_setting":
+            if not self.sun_available:
+                return None
             sunset = datetime.fromtimestamp(self.ts).replace(hour=18, minute=0, second=0)
             if datetime.fromtimestamp(self.ts) >= sunset:
                 sunset = sunset + timedelta(days=1)
@@ -155,10 +171,10 @@ class JinjaController:
         return value
 
     def as_timestamp(self, value) -> float:
+        if isinstance(value, StateObj):
+            return float(value.last_changed)
         if isinstance(value, datetime):
             return value.timestamp()
-        if isinstance(value, StateObj):
-            return value.last_changed.timestamp()
         return float(value)
 
     def is_number(self, value) -> bool:
@@ -168,7 +184,7 @@ class JinjaController:
         except (TypeError, ValueError):
             return False
 
-    def scan(self) -> dict:
+    def _ctx(self, extra: dict | None = None) -> dict:
         ctx = dict(self.vars)
         ctx.update(
             {
@@ -183,9 +199,30 @@ class JinjaController:
                 "none": None,
             }
         )
-        rendered = self.tpl.render(**ctx).strip()
+        if extra:
+            ctx.update(extra)
+        return ctx
+
+    def boot(self) -> dict:
+        ctx = self._ctx()
+        cycle_id = self.boot_cycle_tpl.render(**ctx).strip()
+        mode = self.boot_mode_tpl.render(**ctx).strip()
+        self.vars["cycle_id"] = cycle_id
+        self.vars["op_mode"] = mode
+        self.vars["evening_safe"] = mode in {"DUSK", "NIGHT"}
+        self.vars["day_hold_auto"] = mode == "DAY"
+        self.vars["light_phase"] = "neutral"
+        self.vars["allow_commands"] = False
+        self.vars["evening_tasks"] = {}
+        self.vars["hold"] = []
+        self.vars["issued"] = {}
+        self.vars["deferred"] = {}
+        self.vars["night_started"] = False
+        return {"cycle_id": cycle_id, "op_mode": mode, "evening_safe": self.vars["evening_safe"]}
+
+    def scan(self) -> dict:
+        rendered = self.tpl.render(**self._ctx()).strip()
         result = ast.literal_eval(rendered)
-        # Mimic HA native types: keep dict/list objects for the next scan.
         for key in (
             "op_mode",
             "light_phase",
@@ -193,25 +230,34 @@ class JinjaController:
             "bright_since",
             "notify_since",
             "night_dark_since",
-            "pending",
-            "done",
             "hold",
             "pre_sent",
             "fin_sent",
             "pre_sent_at",
-            "night_close_started",
+            "night_started",
             "final_due_at",
             "last_auto",
             "prev_covers",
-            "pending_closed",
             "deferred",
             "issued",
+            "evening_tasks",
             "evening_safe",
+            "day_hold_auto",
             "cycle_id",
         ):
             self.vars[key] = result[key]
         self.vars["allow_commands"] = True
         return result
+
+    def command_gate(self, cmd: dict) -> dict:
+        ctx = self._ctx({"cmd": cmd, "window_settle_s": self.vars["window_settle_s"]})
+        win_ok = self.win_ok_tpl.render(**ctx).strip().lower() == "true"
+        ctx["win_ok"] = win_ok
+        settle_ok = self.settle_ok_tpl.render(**ctx).strip().lower() == "true"
+        ctx["settle_ok"] = settle_ok
+        close_ok = self.close_ok_tpl.render(**ctx).strip().lower() == "true"
+        open_ok = self.open_ok_tpl.render(**ctx).strip().lower() == "true"
+        return {"win_ok": win_ok, "settle_ok": settle_ok, "close_ok": close_ok, "open_ok": open_ok}
 
     def _states_proxy(self):
         controller = self
