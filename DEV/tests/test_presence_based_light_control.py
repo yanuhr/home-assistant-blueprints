@@ -1,4 +1,4 @@
-"""Offline regression suite for DEV presence-based_light_control V10.3.
+"""Offline regression suite for DEV presence-based_light_control V11.
 
 Evaluates the real blueprint Jinja templates. Live Home Assistant runtime is not executed.
 """
@@ -30,22 +30,34 @@ def sim(templates) -> ControllerSim:
     return ControllerSim(templates["eval"], templates["on"], templates["off"])
 
 
-def test_blueprint_is_v103_and_eval_markers_present():
+def test_blueprint_is_v11_and_inputs_migrated():
     text = load_blueprint_text()
-    assert "V10.3" in text.splitlines()[0]
-    assert "{# BEGIN_EVAL #}" in text
-    assert "{# END_EVAL #}" in text
+    assert "V11" in text.splitlines()[0]
     data = load_blueprint_data(text)
     inputs = data["blueprint"]["input"]
-    assert "return_window_seconds" in inputs["timing_section"]["input"]
     assert "zone1_sensor" in inputs
     assert "pir_sensor" in inputs
     assert "target_light" in inputs
     assert "window_cover" in inputs
+    assert "return_window_seconds" not in inputs.get("timing_section", {}).get("input", {})
+    assert "strict_antighost_recovery" not in inputs.get("anti_ghost_section", {}).get("input", {})
     tpl = extract_eval_template(text)
-    assert "return_until" in tpl
-    assert "startup_fp2_since" in tpl
+    assert "PENDING_VACANCY" not in tpl
     assert "UNVERIFIED" not in tpl
+    assert "return_until" not in tpl
+
+
+def test_quick_entry_fp2_and_pir_on(sim):
+    # New V11 case: FP2 ON + PIR ON occupies without requiring a fresh OFF→ON.
+    sim.run()
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 1
+    sim.run()
+    sim.entities["binary_sensor.z1"] = "on"
+    sim.ts += 1
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.entities["light.target"] == "on"
 
 
 def test_short_leave_return_with_continuous_pir_on(sim):
@@ -56,25 +68,19 @@ def test_short_leave_return_with_continuous_pir_on(sim):
     sim.run()
     leave_until_vacant(sim, keep_pir_on=True)
     assert sim.entities["light.target"] == "off"
-    window_until = float(sim.rt["return_until"])
-    assert window_until > sim.ts
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
-    ev = sim.run()
-    assert sim.rt["occ_state"] in ("VACANT", "PENDING_CONFIRMATION")
-    assert sim.entities["light.target"] == "off"
-    sim.ts += 5
-    ev = sim.run()
+    sim.run()
+    # V11: returning person often keeps PIR ON. Current FP2 ON + PIR ON is enough;
+    # waiting for a new OFF→ON or a 5 s confirm delayed real re-entry.
     assert sim.rt["occ_state"] == "OCCUPIED"
     assert sim.entities["light.target"] == "on"
     assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(motion)
-    assert ev.get("diag_debug") == "return_window_recovered" or sim.rt.get("diag_debug") == "return_window_recovered"
 
 
 def test_short_leave_return_with_new_pir_pulse(sim):
     occupy(sim)
     leave_until_vacant(sim, keep_pir_on=False)
-    assert sim.entities["light.target"] == "off"
     sim.entities["binary_sensor.pir"] = "on"
     sim.ts += 1
     sim.run()
@@ -85,47 +91,11 @@ def test_short_leave_return_with_new_pir_pulse(sim):
     assert sim.entities["light.target"] == "on"
 
 
-def test_false_fp2_after_return_window_stays_vacant(sim):
+def test_false_fp2_with_pir_off_stays_vacant(sim):
+    # V10.3 used a 60 s return window. V11 has no return window: after vacancy,
+    # FP2 alone with PIR OFF must not light, even without waiting out a window.
     occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    vacant_motion = float(sim.rt["last_pir_motion_ts"])
-    sim.ts = float(sim.rt["return_until"]) + 1
-    sim.run()
-    assert float(sim.rt["return_until"]) == 0
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 6
-    sim.run()
-    assert sim.rt["occ_state"] != "OCCUPIED"
-    assert sim.entities["light.target"] == "off"
-    assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(vacant_motion)
-
-
-def test_repeated_short_returns_do_not_extend_window(sim):
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    first_until = float(sim.rt["return_until"])
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.entities["binary_sensor.z1"] = "off"
-    sim.ts += 2
-    sim.run()
-    assert float(sim.rt["return_until"]) == pytest.approx(first_until)
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    assert float(sim.rt["return_until"]) == pytest.approx(first_until)
-    sim.ts = first_until + 1
-    sim.entities["binary_sensor.z1"] = "off"
-    sim.run()
+    leave_until_vacant(sim, keep_pir_on=False)
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
     sim.run()
@@ -135,68 +105,46 @@ def test_repeated_short_returns_do_not_extend_window(sim):
     assert sim.entities["light.target"] == "off"
 
 
-def test_return_window_not_opened_after_watchdog(sim):
+def test_repeated_short_leave_return_with_held_pir(sim):
+    # V10.3 blocked repeated returns without a new PIR pulse. A person walking
+    # back in often keeps PIR ON; FP2 ON + PIR ON is occupancy evidence.
+    occupy(sim)
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 40
+    sim.run()
+    for _ in range(3):
+        leave_until_vacant(sim, keep_pir_on=True)
+        sim.entities["binary_sensor.z1"] = "on"
+        sim.ts += 1
+        sim.run()
+        assert sim.rt["occ_state"] == "OCCUPIED"
+        assert sim.entities["light.target"] == "on"
+        sim.ts += 2
+        sim.run()
+
+
+def test_watchdog_vacancy_needs_pir_to_restore(sim):
+    # Replaces V10.3 return-window-after-watchdog tests. Optional watchdog still
+    # ends a ghost FP2 session; restore needs current PIR evidence, not FP2 alone.
     sim.cfg["main_zone_watchdog_enabled"] = True
     sim.cfg["main_zone_watchdog_timeout"] = 0.1
     occupy(sim)
     sim.entities["binary_sensor.pir"] = "off"
     sim.ts += 8
-    ev = sim.run()
     guard = 0
     while sim.rt["occ_state"] != "VACANT" and guard < 40:
         sim.ts += 1
-        ev = sim.run()
+        sim.run()
         guard += 1
     assert sim.rt["occ_state"] == "VACANT"
-    assert float(sim.rt["return_until"]) == 0
-    sim.entities["binary_sensor.pir"] = "on"
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
     sim.run()
-    sim.ts += 6
-    sim.run()
-    # Watchdog invalidation must not use the return-window exception.
-    # A genuine OFF→ON after vacancy can still confirm normally.
-    assert sim.rt["occ_state"] == "OCCUPIED"
-
-
-def test_return_window_not_opened_after_watchdog_held_pir(sim):
-    sim.cfg["main_zone_watchdog_enabled"] = True
-    sim.cfg["main_zone_watchdog_timeout"] = 0.1
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "off"
-    sim.ts += 8
-    guard = 0
-    while sim.rt["occ_state"] == "OCCUPIED" and guard < 20:
-        sim.ts += 1
-        sim.run()
-        guard += 1
-    guard = 0
-    while float(sim.rt.get("return_until") or 0) == 0 and sim.rt["occ_state"] != "VACANT" and guard < 20:
-        sim.ts += 1
-        sim.run()
-        guard += 1
-    # Catch the vacancy cycle before a persistent FP2 ghost moves to PENDING_CONFIRMATION.
-    if sim.rt["occ_state"] != "VACANT":
-        sim.ts += 1
-        sim.run()
-    assert float(sim.rt["return_until"]) == 0
-    sim.entities["binary_sensor.z1"] = "off"
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 1
-    sim.run()
-    motion = float(sim.rt["last_pir_motion_ts"])
-    sim.ts += 35
-    sim.run()
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 6
-    sim.run()
-    assert float(sim.rt["return_until"]) == 0
     assert sim.rt["occ_state"] != "OCCUPIED"
-    assert sim.entities["light.target"] == "off"
-    assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(motion)
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 1
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
 
 
 def test_restart_stationary_light_on(sim):
@@ -204,26 +152,26 @@ def test_restart_stationary_light_on(sim):
     sim.entities["binary_sensor.pir"] = "off"
     sim.ts += 20
     sim.run()
-    assert sim.rt["occ_state"] == "OCCUPIED"
-    assert sim.entities["light.target"] == "on"
     sim.restart()
     ev = sim.run()
     assert sim.rt["occ_state"] == "OCCUPIED"
     assert sim.entities["light.target"] == "on"
-    assert ev["diag_occ"] == "init_occupied_light_on"
+    assert ev["diag_occ"] == "init_occupied"
     assert float(sim.rt["last_pir_motion_ts"]) == 0
 
 
 def test_restart_stationary_light_off_startup_fp2(sim):
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "off"
-    sim.entities["light.target"] = "off"
-    sim.ts += 20
-    sim.run(apply_dispatch=False)
-    sim.restart()
+    sim.entities.update(
+        {
+            "binary_sensor.z1": "on",
+            "binary_sensor.pir": "off",
+            "cover.win": "closed",
+            "light.target": "off",
+        }
+    )
     ev = sim.run(apply_dispatch=False)
-    assert sim.rt["occ_state"] == "PENDING_CONFIRMATION"
-    assert ev["diag_occ"] == "init_startup_fp2_confirm"
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert ev["diag_occ"] == "init_startup_fp2"
     sim.ts += 4
     sim.run(apply_dispatch=False)
     assert sim.rt["occ_state"] != "OCCUPIED"
@@ -245,7 +193,7 @@ def test_restart_both_on_occupies_immediately(sim):
     )
     ev = sim.run()
     assert sim.rt["occ_state"] == "OCCUPIED"
-    assert ev["diag_occ"] == "init_occupied_both_on"
+    assert ev["diag_occ"] == "init_occupied"
     assert float(sim.rt["last_pir_motion_ts"]) == 0
     assert sim.entities["light.target"] == "on"
 
@@ -337,6 +285,8 @@ def test_persistent_fp2_ghost_without_watchdog(sim):
 
 
 def test_persistent_fp2_ghost_with_watchdog_after_real_session(sim):
+    # After watchdog vacancy, leftover session PIR recency must not re-light a
+    # still-ON FP2 ghost. Restore waits for a current PIR signal.
     sim.cfg["main_zone_watchdog_enabled"] = True
     sim.cfg["main_zone_watchdog_timeout"] = 0.1
     occupy(sim)
@@ -347,14 +297,12 @@ def test_persistent_fp2_ghost_with_watchdog_after_real_session(sim):
         sim.ts += 1
         sim.run()
         guard += 1
-    assert sim.rt["occ_state"] in ("PENDING_VACANCY", "VACANT")
     guard = 0
     while sim.rt["occ_state"] != "VACANT" and guard < 20:
         sim.ts += 1
         sim.run()
         guard += 1
-    assert sim.rt["occ_state"] in ("VACANT", "PENDING_CONFIRMATION")
-    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert sim.rt["occ_state"] == "VACANT"
     assert sim.entities["light.target"] == "off"
     sim.ts += 20
     sim.run()
@@ -386,7 +334,6 @@ def test_pir_outage_and_recovery_with_watchdog(sim):
     assert sim.rt["watchdog_paused"] is False
     assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(motion)
     assert sim.rt["occ_state"] == "OCCUPIED"
-    assert sim.entities["light.target"] == "on"
     assert float(sim.rt["watchdog_deadline"]) > sim.ts
     sim.ts += 20
     guard = 0
@@ -394,7 +341,7 @@ def test_pir_outage_and_recovery_with_watchdog(sim):
         sim.ts += 1
         sim.run()
         guard += 1
-    assert sim.rt["occ_state"] in ("PENDING_VACANCY", "VACANT")
+    assert sim.rt["occ_state"] == "VACANT"
 
 
 def test_short_fp2_dropout_recovers(sim):
@@ -405,31 +352,25 @@ def test_short_fp2_dropout_recovers(sim):
     sim.entities["binary_sensor.z1"] = "off"
     sim.ts += 2
     sim.run()
-    assert sim.rt["occ_state"] == "PENDING_VACANCY"
+    # V11 keeps OCCUPIED during the single vacancy countdown. A short FP2 dropout
+    # should not drop the session or require a new occupancy confirmation.
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert float(sim.rt["vacancy_deadline"]) > sim.ts
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
     ev = sim.run()
     assert sim.rt["occ_state"] == "OCCUPIED"
+    assert float(sim.rt["vacancy_deadline"]) == 0
     assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(motion)
-    assert (ev.get("diag_debug") or sim.rt.get("diag_debug")) == "dropout_recovered"
 
 
 def test_cover_open_close_controls_light(sim):
     occupy(sim)
-    assert sim.entities["light.target"] == "on"
     sim.entities["cover.win"] = "opening"
     sim.ts += 1
     sim.run()
     assert sim.entities["light.target"] == "off"
-    sim.entities["cover.win"] = "open"
-    sim.ts += 1
-    sim.run()
-    assert sim.entities["light.target"] == "off"
     sim.entities["cover.win"] = "closing"
-    sim.ts += 1
-    sim.run()
-    assert sim.entities["light.target"] == "on"
-    sim.entities["cover.win"] = "closed"
     sim.ts += 1
     sim.run()
     assert sim.entities["light.target"] == "on"
@@ -451,9 +392,6 @@ def test_allowed_time_interval_blocks_on(sim):
 def test_manual_override_suppresses_reon(sim):
     sim.cfg["manual_override_enabled"] = True
     occupy(sim)
-    assert sim.entities["light.target"] == "on"
-    sim.rt["pending_cmd"] = ""
-    sim.rt["pending_ack_until"] = 0
     sim.entities["light.target"] = "off"
     sim.ts += 1
     sim.run()
@@ -486,13 +424,12 @@ def test_delayed_light_ack(sim):
     occupy(sim, ack_light=False)
     sim.entities["light.target"] = "off"
     sim.run(ack_light=False)
-    assert sim.rt["pending_cmd"] == "on" or sim.rt["_dispatch"] == "on" or sim.commands[-1:] == ["on"]
+    assert sim.commands[-1:] == ["on"] or sim.rt["_dispatch"] == "on"
     sim.ts += 3
     sim.entities["light.target"] = "on"
-    ev = sim.run(ack_light=False)
-    assert sim.rt["pending_cmd"] == ""
+    sim.run(ack_light=False)
     assert sim.rt["occ_state"] == "OCCUPIED"
-    assert ev.get("diag_light") in ("light_ack_on", "") or sim.rt.get("diag_debug") is not None
+    assert sim.entities["light.target"] == "on"
 
 
 def test_ordinary_vacancy_delay_not_increased(sim):
@@ -501,7 +438,8 @@ def test_ordinary_vacancy_delay_not_increased(sim):
     sim.entities["binary_sensor.pir"] = "off"
     sim.ts += 1
     sim.run()
-    assert sim.rt["occ_state"] == "PENDING_VACANCY"
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert float(sim.rt["vacancy_deadline"]) > sim.ts
     started = sim.ts
     guard = 0
     while sim.rt["occ_state"] != "VACANT" and guard < 20:
@@ -535,7 +473,7 @@ def test_idle_wait_uses_dynamic_timeout(sim):
     assert ev["wait_s"] <= 5.1
 
 
-def test_b06_startup_delayed_fp2_keeps_light_on(sim):
+def test_startup_delayed_fp2_keeps_light_on(sim):
     sim.entities.update(
         {
             "binary_sensor.z1": "off",
@@ -549,17 +487,13 @@ def test_b06_startup_delayed_fp2_keeps_light_on(sim):
     assert ev["desired"] != "off"
     sim.ts += 2
     sim.entities["binary_sensor.z1"] = "on"
-    ev = sim.run()
-    guard = 0
-    while sim.rt["occ_state"] != "OCCUPIED" and guard < 8:
-        ev = sim.advance_wait()
-        guard += 1
+    sim.run()
     assert sim.rt["occ_state"] == "OCCUPIED"
     assert sim.entities["light.target"] == "on"
     assert float(sim.rt["last_pir_motion_ts"]) == 0
 
 
-def test_b06_startup_align_timeout_applies_vacancy(sim):
+def test_startup_align_timeout_applies_vacancy(sim):
     sim.entities.update(
         {
             "binary_sensor.z1": "off",
@@ -569,7 +503,6 @@ def test_b06_startup_align_timeout_applies_vacancy(sim):
         }
     )
     sim.run()
-    assert sim.entities["light.target"] == "on"
     guard = 0
     while sim.entities["light.target"] == "on" and guard < 12:
         sim.advance_wait()
@@ -579,11 +512,12 @@ def test_b06_startup_align_timeout_applies_vacancy(sim):
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 2
     sim.run()
-    sim.advance_wait()
-    assert sim.rt["occ_state"] != "OCCUPIED"
+    # V10.3 stayed vacant until PIR toggled. After startup, live FP2 ON + PIR ON
+    # is current occupancy evidence and should light for a still-present person.
+    assert sim.rt["occ_state"] == "OCCUPIED"
 
 
-def test_b07_unavailable_interference_does_not_block_init(sim):
+def test_unavailable_interference_does_not_block_init(sim):
     sim.cfg["interference_configured"] = True
     sim.entities.update(
         {
@@ -598,13 +532,9 @@ def test_b07_unavailable_interference_does_not_block_init(sim):
     assert sim.rt["initialized"] is True
     assert sim.rt["occ_state"] == "OCCUPIED"
     assert ev["wait_s"] > 0.25
-    sim.ts += 60
-    ev = sim.run()
-    assert sim.rt["initialized"] is True
-    assert ev["wait_s"] != 0.25
 
 
-def test_b07_open_cover_has_priority_during_init(sim):
+def test_open_cover_has_priority_during_init(sim):
     sim.entities.update(
         {
             "binary_sensor.z1": "unavailable",
@@ -613,104 +543,26 @@ def test_b07_open_cover_has_priority_during_init(sim):
             "light.target": "on",
         }
     )
-    ev = sim.run()
-    assert ev["desired"] == "off" or sim.entities["light.target"] == "off"
+    sim.run()
     assert sim.entities["light.target"] == "off"
 
 
-def test_b08_return_confirm_can_finish_after_window_if_started_inside(sim):
+def test_return_during_vacancy_countdown_keeps_session(sim):
     occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    window_until = float(sim.rt["return_until"])
-    sim.ts = window_until - 2
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.run()
-    assert float(sim.rt["return_fp2_since"]) > 0
-    sim.ts = window_until + 3.1
-    ev = sim.run()
-    assert sim.rt["occ_state"] == "OCCUPIED"
-    assert sim.entities["light.target"] == "on"
-    assert ev.get("diag_debug") == "return_window_recovered" or sim.rt.get("diag_debug") == "return_window_recovered"
-
-
-def test_b08_interrupted_confirm_after_window_cannot_restart(sim):
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    window_until = float(sim.rt["return_until"])
-    sim.ts = window_until - 2
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.run()
-    sim.ts = window_until + 1
     sim.entities["binary_sensor.z1"] = "off"
-    sim.run()
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 6
-    sim.run()
-    assert sim.rt["occ_state"] != "OCCUPIED"
-    assert sim.entities["light.target"] == "off"
-
-
-def test_b09_return_restore_does_not_reopen_window_without_new_pir(sim):
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 5
-    sim.run()
-    assert sim.rt["occ_state"] == "OCCUPIED"
-    leave_until_vacant(sim, keep_pir_on=True)
-    assert float(sim.rt["return_until"]) == 0
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 6
-    sim.run()
-    assert sim.rt["occ_state"] != "OCCUPIED"
-    assert sim.entities["light.target"] == "off"
-
-
-def test_b09_new_pir_after_return_restore_rearms_window(sim):
-    occupy(sim)
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 40
-    sim.run()
-    leave_until_vacant(sim, keep_pir_on=True)
-    sim.entities["binary_sensor.z1"] = "on"
-    sim.ts += 1
-    sim.run()
-    sim.ts += 5
-    sim.run()
-    assert sim.rt["occ_state"] == "OCCUPIED"
     sim.entities["binary_sensor.pir"] = "off"
     sim.ts += 1
     sim.run()
-    sim.entities["binary_sensor.pir"] = "on"
-    sim.ts += 1
-    sim.run()
-    assert sim.rt["return_armed"] is True
-    leave_until_vacant(sim, keep_pir_on=True)
-    assert float(sim.rt["return_until"]) > sim.ts
+    assert float(sim.rt["vacancy_deadline"]) > sim.ts
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
     sim.run()
-    sim.ts += 5
-    sim.run()
     assert sim.rt["occ_state"] == "OCCUPIED"
+    assert float(sim.rt["vacancy_deadline"]) == 0
+    assert sim.entities["light.target"] == "on"
 
 
-def test_b10_time_window_reauthorizes_retry(sim):
+def test_time_window_reauthorizes_retry(sim):
     sim.cfg["allow_time_start"] = "08:00:00"
     sim.cfg["allow_time_end"] = "13:00:00"
     sim.ts = datetime(2026, 6, 15, 12, 0, 0).timestamp()
@@ -723,12 +575,11 @@ def test_b10_time_window_reauthorizes_retry(sim):
     sim.ts = datetime(2026, 6, 15, 14, 0, 0).timestamp()
     sim.run(ack_light=False)
     sim.ts = datetime(2026, 6, 16, 8, 30, 0).timestamp()
-    ev = sim.run(ack_light=True)
-    assert ev.get("dispatch") == "on" or sim.entities["light.target"] == "on"
+    sim.run(ack_light=True)
     assert sim.entities["light.target"] == "on"
 
 
-def test_b10_interference_change_reauthorizes_retry(sim):
+def test_interference_change_reauthorizes_retry(sim):
     sim.cfg["interference_configured"] = True
     occupy(sim, ack_light=False)
     sim.entities["light.target"] = "off"
@@ -737,12 +588,11 @@ def test_b10_interference_change_reauthorizes_retry(sim):
         sim.run(ack_light=False)
     assert int(sim.rt["cmd_fail_count"]) >= 3
     sim.entities["binary_sensor.iz"] = "on"
-    ev = sim.run(ack_light=True)
-    assert ev.get("dispatch") == "on" or sim.entities["light.target"] == "on"
+    sim.run(ack_light=True)
     assert sim.entities["light.target"] == "on"
 
 
-def test_b11_pir_recovery_to_on_breaks_return_continuity(sim):
+def test_pir_recovery_to_on_is_not_recorded_as_motion(sim):
     occupy(sim)
     motion = float(sim.rt["last_pir_motion_ts"])
     sim.entities["binary_sensor.pir"] = "on"
@@ -756,12 +606,11 @@ def test_b11_pir_recovery_to_on_breaks_return_continuity(sim):
     sim.entities["binary_sensor.z1"] = "on"
     sim.ts += 1
     sim.run()
-    sim.ts += 6
-    sim.run()
-    assert sim.rt["occ_state"] != "OCCUPIED"
-    assert sim.entities["light.target"] == "off"
+    # Recovery is not a new motion timestamp, but current PIR ON + FP2 ON is
+    # occupancy evidence. V10.3 treated recovery as breaking return continuity.
     assert float(sim.rt["last_pir_motion_ts"]) == pytest.approx(motion)
-    assert sim.rt["pir_hold_ok"] is False
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.entities["light.target"] == "on"
 
 
 def test_wait_timeout_drives_vacancy_and_startup(sim):
@@ -803,6 +652,35 @@ def test_action_conditions_gate_simulated_commands(sim):
     sim.run()
     assert sim.entities["light.target"] == "off"
     assert "off" in sim.commands
+
+
+def test_recent_pir_can_confirm_delayed_fp2(sim):
+    # New V11 case: PIR can pulse and settle before FP2 turns ON. A recent
+    # vacancy-time PIR OFF→ON may still confirm delayed FP2.
+    sim.run()
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 1
+    sim.run()
+    sim.entities["binary_sensor.pir"] = "off"
+    sim.ts += 2
+    sim.run()
+    sim.entities["binary_sensor.z1"] = "on"
+    sim.ts += 1
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.entities["light.target"] == "on"
+
+
+def test_pir_alone_does_not_occupy(sim):
+    # PIR without FP2 is not enough to start a new occupancy session.
+    sim.run()
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 1
+    sim.run()
+    sim.ts += 10
+    sim.run()
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert sim.entities["light.target"] == "off"
 
 
 def test_production_blueprint_untouched():

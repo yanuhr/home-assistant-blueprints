@@ -1,8 +1,7 @@
-"""Evaluate the real presence-based_light_control V10.3 YAML Jinja templates."""
+"""Evaluate the real presence-based_light_control V11 YAML Jinja templates."""
 from __future__ import annotations
 
 import ast
-import re
 from datetime import datetime
 from pathlib import Path
 
@@ -86,6 +85,19 @@ def ha_default(value, default="", boolean=False):
     return default if value in (None, "") else value
 
 
+def ha_as_timestamp(value, default=0):
+    if value is None or value == "":
+        return float(default)
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.timestamp()
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 class Clock:
     def __init__(self, ts: float):
         self._ts = float(ts)
@@ -97,36 +109,82 @@ class Clock:
         return datetime.fromtimestamp(self._ts).strftime(fmt)
 
 
+class StateObj:
+    def __init__(self, state: str, last_changed: float):
+        self.state = state
+        self.last_changed = last_changed
+
+    def __str__(self) -> str:
+        return self.state
+
+
+class StateMap:
+    def __init__(self, sim: "ControllerSim"):
+        self.sim = sim
+
+    def __call__(self, entity_id: str) -> str:
+        return self.sim.entities.get(entity_id, "unknown")
+
+    def __getitem__(self, entity_id: str) -> StateObj:
+        return StateObj(
+            self.sim.entities.get(entity_id, "unknown"),
+            self.sim.changed.get(entity_id, 0.0),
+        )
+
+
+class EntityDict(dict):
+    def __init__(self, sim_ref, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sim_ref = sim_ref
+
+    def __setitem__(self, key, value):
+        sim = self._sim_ref()
+        if sim is not None and self.get(key) != value:
+            sim.changed[key] = sim.ts
+        super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs):
+        data = dict(*args, **kwargs)
+        for key, value in data.items():
+            self[key] = value
+
+
 class ControllerSim:
     """Carry runtime variables across eval cycles against the real Jinja template."""
 
     def __init__(self, eval_tpl: str, on_cond: str, off_cond: str):
         self.ts = datetime(2026, 6, 15, 12, 0, 0).timestamp()
-        self.entities: dict[str, str] = {
-            "binary_sensor.z1": "off",
-            "binary_sensor.pir": "off",
-            "binary_sensor.iz": "off",
-            "cover.win": "closed",
-            "light.target": "off",
+        self.changed = {
+            "binary_sensor.z1": self.ts,
+            "binary_sensor.pir": self.ts,
+            "binary_sensor.iz": self.ts,
+            "cover.win": self.ts,
+            "light.target": self.ts,
         }
+        self.entities = EntityDict(
+            lambda: self,
+            {
+                "binary_sensor.z1": "off",
+                "binary_sensor.pir": "off",
+                "binary_sensor.iz": "off",
+                "cover.win": "closed",
+                "light.target": "off",
+            },
+        )
         self.cfg = {
             "pir_configured": True,
             "interference_configured": False,
             "cover_configured": True,
-            "strict_antighost_recovery": True,
             "main_zone_watchdog_enabled": False,
             "manual_override_enabled": False,
             "vypinacie_oneskorenie": 5,
             "pir_confirmation_window": 30,
             "pir_retention_seconds": 5,
             "interference_timeout": 10,
-            "return_window_seconds": 60,
             "sensor_uncertainty_timeout": 600,
             "main_zone_watchdog_timeout": 60,
-            "cmd_ack_seconds": 8,
             "cmd_retry_seconds": 5,
             "cmd_retry_limit": 3,
-            "return_confirm_seconds": 5,
             "startup_confirm_seconds": 8,
             "idle_wait_seconds": 15,
             "allow_time_start": "00:00:00",
@@ -143,6 +201,7 @@ class ControllerSim:
         self.env.filters["float"] = ha_float
         self.env.filters["bool"] = ha_bool
         self.env.filters["default"] = ha_default
+        self.env.filters["as_timestamp"] = ha_as_timestamp
         self.tpl = self.env.from_string(eval_tpl)
         on_src = on_cond.strip()
         off_src = off_cond.strip()
@@ -159,44 +218,34 @@ class ControllerSim:
     def base_rt() -> dict:
         return {
             "occ_state": "VACANT",
-            "pir_seen_on": False,
-            "pir_confirm_until": 0,
-            "pir_confirm_consumed": False,
-            "pir_confirm_origin": "",
-            "last_pir_motion_ts": 0,
-            "vacancy_pir_until": 0,
             "vacancy_deadline": 0,
-            "interference_deadline": 0,
+            "last_pir_motion_ts": 0,
+            "entry_pir_ts": 0,
             "watchdog_deadline": 0,
             "uncertainty_deadline": 0,
-            "return_until": 0,
-            "return_fp2_since": 0,
-            "return_armed": False,
-            "pir_hold_ok": False,
+            "startup_until": 0,
             "startup_fp2_since": 0,
-            "startup_recovery_done": False,
+            "vacancy_needs_pir": False,
             "watchdog_paused": False,
-            "cmd_fail_count": 0,
-            "prev_time_allowed": "",
-            "pending_light_off_deadline": 0,
-            "pending_cmd": "",
-            "pending_ack_until": 0,
-            "pending_cmd_reason": "",
-            "obsolete_cmd": "",
-            "obsolete_until": 0,
-            "last_cmd_attempt_ts": 0,
-            "last_cmd_dir": "",
-            "auth_until": 0,
-            "cover_off_priority": False,
-            "invalidation_reason": "",
             "manual_suppress": False,
             "initialized": False,
+            "last_cmd_dir": "",
+            "last_cmd_ts": 0,
+            "cmd_fail_count": 0,
+            "last_desired": "",
             "prev_z1": "",
             "prev_iz": "",
             "prev_pir": "",
             "prev_cover": "",
             "prev_light": "",
+            "prev_pir_changed": 0,
+            "prev_z1_changed": 0,
         }
+
+    def set_state(self, entity_id: str, state: str) -> None:
+        if self.entities.get(entity_id) != state:
+            self.changed[entity_id] = self.ts
+        self.entities[entity_id] = state
 
     def states(self, entity_id: str) -> str:
         return self.entities.get(entity_id, "unknown")
@@ -215,12 +264,14 @@ class ControllerSim:
         return self.run(apply_dispatch=apply_dispatch, ack_light=ack_light)
 
     def run(self, apply_dispatch: bool = True, ack_light: bool = True) -> dict:
+        state_map = StateMap(self)
         ctx = {
             **self.cfg,
             **self.rt,
             "now": lambda: Clock(self.ts),
-            "states": self.states,
+            "states": state_map,
             "namespace": JinjaNamespace,
+            "as_timestamp": ha_as_timestamp,
             "none": None,
         }
         rendered = self.tpl.render(**ctx).strip()
@@ -239,88 +290,39 @@ class ControllerSim:
             **self.cfg,
             **self.rt,
             "dispatch_light": self.rt.get("_dispatch", ""),
-            "action_reason": self.rt.get("_reason", ""),
-            "cover_off_priority": self.rt.get("cover_off_priority", False),
+            "desired_light": self.rt.get("_desired", ""),
             "now": lambda: Clock(self.ts),
-            "states": self.states,
+            "states": StateMap(self),
             "is_state": self.is_state,
             "none": None,
         }
 
     def _apply(self, ev: dict, apply_dispatch: bool, ack_light: bool):
-        keys = [
-            "occ_state",
-            "pir_seen_on",
-            "pir_confirm_until",
-            "pir_confirm_consumed",
-            "pir_confirm_origin",
-            "last_pir_motion_ts",
-            "vacancy_pir_until",
-            "vacancy_deadline",
-            "interference_deadline",
-            "watchdog_deadline",
-            "uncertainty_deadline",
-            "return_until",
-            "return_fp2_since",
-            "return_armed",
-            "pir_hold_ok",
-            "startup_fp2_since",
-            "startup_recovery_done",
-            "watchdog_paused",
-            "cmd_fail_count",
-            "prev_time_allowed",
-            "pending_light_off_deadline",
-            "pending_cmd",
-            "pending_ack_until",
-            "pending_cmd_reason",
-            "obsolete_cmd",
-            "obsolete_until",
-            "last_cmd_attempt_ts",
-            "last_cmd_dir",
-            "auth_until",
-            "cover_off_priority",
-            "invalidation_reason",
-            "manual_suppress",
-            "initialized",
-            "diag_block_reason",
-            "pir_age_s",
-            "pir_episode_eligible",
-            "main_retain",
-            "pir_retention_active",
-            "interference_retain",
-            "dropout_eligible",
-            "vac_remain_s",
-            "auth_remain_s",
-            "diag_debug",
-            "diag_occ",
-            "reject_ghost",
-            "wait_s",
-        ]
-        for key in keys:
-            if key in ev:
-                self.rt[key] = ev[key]
+        for key, value in ev.items():
+            if key not in ("z1_raw", "iz_raw", "pir_raw", "cover_raw", "light_raw", "z1_changed", "pir_changed"):
+                self.rt[key] = value
         self.rt["prev_z1"] = ev["z1_raw"]
         self.rt["prev_iz"] = ev["iz_raw"]
         self.rt["prev_pir"] = ev["pir_raw"]
         self.rt["prev_cover"] = ev["cover_raw"]
         self.rt["prev_light"] = ev["light_raw"]
+        self.rt["prev_z1_changed"] = ev.get("z1_changed", 0)
+        self.rt["prev_pir_changed"] = ev.get("pir_changed", 0)
         self.rt["_desired"] = ev.get("desired", "")
         self.rt["_dispatch"] = ev.get("dispatch", "")
         self.rt["_reason"] = ev.get("reason", "")
+        self.rt["wait_s"] = ev.get("wait_s", 15)
         if apply_dispatch and ev.get("dispatch") in ("on", "off"):
             light = self.entities.get(self.cfg["target_light_id"], "unknown")
             allowed = self.action_on_ok() if ev["dispatch"] == "on" else self.action_off_ok()
             if not allowed:
                 self.rejected_commands.append(ev["dispatch"])
             elif light in ("on", "off") and light != ev["dispatch"]:
-                self.rt["pending_cmd"] = ev["dispatch"]
-                self.rt["pending_ack_until"] = self.ts + float(self.cfg["cmd_ack_seconds"])
-                self.rt["pending_cmd_reason"] = ev.get("reason", "")
-                self.rt["last_cmd_attempt_ts"] = self.ts
                 self.rt["last_cmd_dir"] = ev["dispatch"]
+                self.rt["last_cmd_ts"] = self.ts
                 self.commands.append(ev["dispatch"])
                 if ack_light:
-                    self.entities[self.cfg["target_light_id"]] = ev["dispatch"]
+                    self.set_state(self.cfg["target_light_id"], ev["dispatch"])
 
 
 def load_templates() -> dict:
@@ -334,13 +336,13 @@ def load_templates() -> dict:
 
 
 def occupy(sim: ControllerSim, *, ack_light: bool = True) -> dict:
-    sim.entities["binary_sensor.z1"] = "off"
-    sim.entities["binary_sensor.pir"] = "off"
+    sim.set_state("binary_sensor.z1", "off")
+    sim.set_state("binary_sensor.pir", "off")
     sim.run(apply_dispatch=True, ack_light=ack_light)
-    sim.entities["binary_sensor.pir"] = "on"
+    sim.set_state("binary_sensor.pir", "on")
     sim.ts += 1
     sim.run(apply_dispatch=True, ack_light=ack_light)
-    sim.entities["binary_sensor.z1"] = "on"
+    sim.set_state("binary_sensor.z1", "on")
     sim.ts += 1
     ev = sim.run(apply_dispatch=True, ack_light=ack_light)
     assert sim.rt["occ_state"] == "OCCUPIED"
@@ -351,9 +353,9 @@ def occupy(sim: ControllerSim, *, ack_light: bool = True) -> dict:
 
 
 def leave_until_vacant(sim: ControllerSim, *, keep_pir_on: bool) -> dict:
-    sim.entities["binary_sensor.z1"] = "off"
+    sim.set_state("binary_sensor.z1", "off")
     if not keep_pir_on:
-        sim.entities["binary_sensor.pir"] = "off"
+        sim.set_state("binary_sensor.pir", "off")
     sim.ts += 1
     ev = sim.run()
     guard = 0
