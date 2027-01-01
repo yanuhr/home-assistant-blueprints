@@ -451,6 +451,24 @@ def test_pending_cover_closes_only_once():
     assert "cover.obyvacka" not in ctl.vars["pending"]
 
 
+def test_pending_remains_if_window_opens_before_close_is_issued():
+    ctl = make_ctl()
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    enter_evening(ctl, lux=100)
+    ctl.advance(16 * 60)
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+    ctl.ts += 30
+    result = ctl.scan()
+    planned = [c for c in result["commands"] if c["cover"] == "cover.obyvacka" and c["action"] == "close"]
+    assert planned
+    assert "cover.obyvacka" in ctl.vars["pending"]
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    ctl.execute(result)
+    assert ctl.states("cover.obyvacka") == "open"
+    assert "cover.obyvacka" in ctl.vars["pending"]
+    assert [c for c in closes(ctl) if c["cover"] == "cover.obyvacka"] == []
+
+
 def test_jinja_boot_templates():
     ctl = JinjaController(ROOMS)
     ctl.ts = datetime(2026, 6, 1, 2, 0, 0).timestamp()

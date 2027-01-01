@@ -505,10 +505,11 @@ actions:
                 {% set cstate = states(cover) %}
                 {% if cstate == 'closed' %}
                   {% set ns.notes = ns.notes + ['pending_done:' ~ cover] %}
-                {% elif ns.op_mode == 'NIGHT' and sensor and states(sensor) == 'off' and (now_ts - as_timestamp(states[sensor].last_changed)) >= (window_settle_s | float(30)) and cstate not in ['closing', 'unknown', 'unavailable'] %}
-                  {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover) if room else cover, 'window_sensor': sensor, 'require_window_closed': true, 'check_settle': true}] %}
                 {% else %}
                   {% set pending_ns.data = pending_ns.data + [cover] %}
+                  {% if ns.op_mode == 'NIGHT' and sensor and states(sensor) == 'off' and (now_ts - as_timestamp(states[sensor].last_changed)) >= (window_settle_s | float(30)) and cstate not in ['closing', 'unknown', 'unavailable'] %}
+                    {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover) if room else cover, 'window_sensor': sensor, 'require_window_closed': true, 'check_settle': true}] %}
+                  {% endif %}
                 {% endif %}
               {% endfor %}
               {% set ns.pending = pending_ns.data %}
@@ -634,6 +635,8 @@ actions:
                     continue_on_error: true
                     target:
                       entity_id: "{{ cmd.cover }}"
+                  - variables:
+                      pending: "{{ pending | reject('eq', cmd.cover) | list }}"
               - if:
                   - condition: template
                     value_template: "{{ open_ok }}"

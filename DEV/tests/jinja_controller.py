@@ -243,18 +243,22 @@ class JinjaController:
         open_ok = self.open_ok_tpl.render(**ctx).strip().lower() == "true"
         return {"win_ok": win_ok, "settle_ok": settle_ok, "close_ok": close_ok, "open_ok": open_ok}
 
-    def step(self) -> dict:
-        result = self.scan()
+    def execute(self, result: dict) -> None:
         for cmd in result["commands"]:
             gate = self.command_gate(cmd)
             if cmd["action"] == "close" and gate["close_ok"]:
                 self.commands.append(cmd)
                 if cmd["cover"] not in self.cover_fail:
                     self.set_state(cmd["cover"], "closed")
+                self.vars["pending"] = [cover for cover in self.vars["pending"] if cover != cmd["cover"]]
             elif cmd["action"] == "open" and gate["open_ok"]:
                 self.commands.append(cmd)
                 if cmd["cover"] not in self.cover_fail:
                     self.set_state(cmd["cover"], "open")
+
+    def step(self) -> dict:
+        result = self.scan()
+        self.execute(result)
         if result["notify_pre"] and result["pre_windows"]:
             for service in self.notify_list:
                 self.notifications.append(
