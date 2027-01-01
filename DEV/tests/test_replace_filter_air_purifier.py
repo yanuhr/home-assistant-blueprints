@@ -80,6 +80,15 @@ class FilterSim:
         self.env.tests["match"] = lambda value, pattern: re.match(str(pattern), str(value)) is not None
         variables = data["actions"][0]["variables"]
         self.templates = {name: self.env.from_string(src) for name, src in variables.items()}
+        mobile = data["actions"][2]["choose"][0]
+        persistent = data["actions"][2]["choose"][1]
+        dismiss = data["actions"][3]["choose"][0]
+        self.mobile_cond = self.env.from_string(mobile["conditions"][0]["value_template"])
+        self.live_send_cond = self.env.from_string(
+            mobile["sequence"][0]["repeat"]["sequence"][0]["if"][0]["value_template"]
+        )
+        self.persistent_cond = self.env.from_string(persistent["conditions"][0]["value_template"])
+        self.dismiss_cond = self.env.from_string(dismiss["conditions"][0]["value_template"])
         self.entities: dict[str, dict] = {}
         self.devices: dict[str, dict] = {}
         self.areas: dict[str, str] = {}
@@ -206,58 +215,60 @@ class FilterSim:
         except (ValueError, SyntaxError):
             return text
 
+    def render_condition(self, template, extra: dict | None = None) -> bool:
+        text = template.render(**self._ctx(extra)).strip()
+        return text in ("True", "true")
+
     def evaluate(self) -> dict:
-        names = [
+        extra: dict = {}
+        result: dict = {}
+        for name in (
             "run_id",
             "trigger_entity",
             "notify_services_filtered",
             "persistent_notification_id",
             "debug_notification_id",
             "filter_eval",
-            "active_items",
-            "eval_reliable",
             "notify_title",
             "summary_message",
-            "immediate_item",
             "immediate_message",
-            "sensor_still_on",
-            "send_daily",
-            "send_immediate",
-            "send_mobile",
-            "send_persistent",
-            "dismiss_persistent",
             "mobile_title",
             "mobile_message",
-        ]
-        extra: dict = {}
-        result: dict = {}
-        for name in names:
-            if name in (
-                "filter_eval",
-                "active_items",
-                "notify_services_filtered",
-                "immediate_item",
-                "eval_reliable",
-                "sensor_still_on",
-                "send_daily",
-                "send_immediate",
-                "send_mobile",
-                "send_persistent",
-                "dismiss_persistent",
-            ):
-                value = self.render_native(name, extra)
-            else:
-                value = self.render(name, extra)
+        ):
+            value = (
+                self.render_native(name, extra)
+                if name in ("notify_services_filtered", "filter_eval")
+                else self.render(name, extra)
+            )
             extra[name] = value
             result[name] = value
+        snap = result["filter_eval"] if isinstance(result["filter_eval"], dict) else {}
+        result["active_items"] = snap.get("items") or []
+        result["eval_reliable"] = bool(snap.get("reliable"))
+        result["sensor_still_on"] = bool(result["trigger_entity"]) and self.states(result["trigger_entity"]) == "on"
+        result["send_immediate"] = (
+            result["run_id"] == "became_on"
+            and ha_bool(self.cfg["immediate"])
+            and result["sensor_still_on"]
+            and bool(result["immediate_message"])
+        )
+        result["send_daily"] = result["run_id"] in ("daily", "manual") and bool(result["summary_message"])
+        result["send_mobile"] = self.render_condition(self.mobile_cond, extra)
+        result["send_persistent"] = self.render_condition(self.persistent_cond, extra)
+        result["dismiss_persistent"] = self.render_condition(self.dismiss_cond, extra)
+        result["live_send_ok"] = self.render_condition(self.live_send_cond, extra)
+        extra.update(result)
         return result
 
     def run_actions(self) -> dict:
         result = self.evaluate()
+        extra = dict(result)
         self.sent = []
         nid = result["persistent_notification_id"]
-        if result["send_mobile"]:
+        if self.render_condition(self.mobile_cond, extra):
             for service in result["notify_services_filtered"]:
+                if not self.render_condition(self.live_send_cond, extra):
+                    continue
                 try:
                     if service in self.notify_fail:
                         raise RuntimeError(service)
@@ -270,12 +281,12 @@ class FilterSim:
                     )
                 except RuntimeError:
                     continue
-        elif result["send_persistent"] and nid:
+        elif self.render_condition(self.persistent_cond, extra) and nid:
             self.persistent[nid] = {
                 "title": result["notify_title"],
                 "message": result["summary_message"],
             }
-        if result["dismiss_persistent"] and nid:
+        if self.render_condition(self.dismiss_cond, extra) and nid:
             self.persistent.pop(nid, None)
         return result
 
@@ -330,6 +341,10 @@ def test_blueprint_inputs_defaults_and_architecture():
     assert inputs["debug"]["default"] is False
     assert data["mode"] == "queued"
     assert [item["id"] for item in data["triggers"]] == ["became_on", "became_off", "daily"]
+    assert data["triggers"][0]["from"] == "off"
+    assert data["triggers"][0]["to"] == "on"
+    assert data["triggers"][1]["to"] == "off"
+    assert "from" not in data["triggers"][1]
     assert "platform:" not in text
     assert "input_boolean" not in text
     assert "time_pattern" not in text
@@ -432,6 +447,7 @@ def test_filter_turned_off_before_immediate_send_is_skipped():
 
 
 def test_complete_and_partial_filter_replacement():
+    # B09: partial replacement no longer updates persistent on became_off.
     sim = FilterSim()
     sim.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
     sim.add_filter("binary_sensor.b", "on", device_id="b", fan_id="fan.b", fan_name="Beta")
@@ -441,6 +457,10 @@ def test_complete_and_partial_filter_replacement():
     sim.entities["binary_sensor.a"]["state"] = "off"
     partial = sim.became_off("binary_sensor.a")
     assert labels_of(partial) == ["Beta"]
+    assert partial["send_persistent"] is False
+    assert sim.persistent[nid]["message"] == "Vymeň filtre (2): Alfa; Beta"
+    updated = sim.daily()
+    assert updated["summary_message"] == "Výmena filtra: Beta"
     assert sim.persistent[nid]["message"] == "Výmena filtra: Beta"
     sim.entities["binary_sensor.b"]["state"] = "off"
     complete = sim.became_off("binary_sensor.b")
@@ -461,9 +481,10 @@ def test_unavailable_sensors_are_not_replace_or_success():
     assert result["dismiss_persistent"] is False
     assert nid in sim.persistent
     sim.entities["binary_sensor.a"]["state"] = "off"
-    partial = sim.became_off("binary_sensor.a")
-    assert partial["eval_reliable"] is False
-    assert partial["dismiss_persistent"] is False
+    restored = sim.became_off("binary_sensor.a")
+    assert restored["eval_reliable"] is False
+    assert restored["send_persistent"] is False
+    assert restored["dismiss_persistent"] is False
     assert nid in sim.persistent
 
 
@@ -516,6 +537,8 @@ def test_long_names_and_strict_message_length():
     result = sim.daily()
     assert len(result["summary_message"]) <= 40
     assert "\n" not in result["summary_message"]
+    assert result["summary_message"].startswith("Výmena filtra: ")
+    assert "…" in result["summary_message"]
 
     multi = FilterSim()
     multi.cfg["max_message_length"] = 40
@@ -525,7 +548,7 @@ def test_long_names_and_strict_message_length():
     packed = multi.daily()
     assert packed["notify_title"] == "Výmena filtra (3)"
     assert len(packed["summary_message"]) <= 40
-    assert "+ " not in packed["summary_message"]
+    assert packed["summary_message"].startswith("Vymeň filtre (3): ")
     assert "ďalších" in packed["summary_message"]
 
 
@@ -589,12 +612,14 @@ def test_both_message_formats():
 
     detailed = FilterSim()
     detailed.cfg["message_format"] = "detailed"
+    detailed.cfg["max_message_length"] = 40
     detailed.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
     detailed.add_filter("binary_sensor.b", "on", device_id="b", fan_id="fan.b", fan_name="Beta")
     detailed_result = detailed.daily()
     assert detailed_result["summary_message"].startswith("Vymeň filter v týchto čističkách:")
     assert "• Alfa" in detailed_result["summary_message"]
     assert "• Beta" in detailed_result["summary_message"]
+    assert len(detailed_result["summary_message"]) > 40
 
 
 def test_duplicate_entities_removed_and_fan_name_preferred():
@@ -627,3 +652,124 @@ def test_restart_like_manual_absence_does_not_send_mobile_on_became_path():
     data = load_blueprint_data()
     trigger_ids = [item["id"] for item in data["triggers"]]
     assert "ha_start" not in trigger_ids
+
+
+def test_b09_became_off_does_not_create_persistent_notification():
+    sim = FilterSim()
+    sim.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    sim.add_filter("binary_sensor.b", "off", device_id="b", fan_id="fan.b", fan_name="Beta")
+    sim.entities["binary_sensor.b"]["state"] = "off"
+    result = sim.became_off("binary_sensor.b")
+    assert result["send_persistent"] is False
+    assert sim.persistent == {}
+
+    immediate = FilterSim()
+    immediate.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    created = immediate.became_on("binary_sensor.a")
+    assert created["send_persistent"] is True
+    assert created["persistent_notification_id"] in immediate.persistent
+
+    disabled = FilterSim()
+    disabled.cfg["immediate"] = False
+    disabled.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    skipped = disabled.became_on("binary_sensor.a")
+    assert skipped["send_persistent"] is False
+    assert disabled.persistent == {}
+
+
+def test_b10_detailed_ignores_max_message_length_and_uses_max_list_items():
+    sim = FilterSim()
+    sim.cfg["message_format"] = "detailed"
+    sim.cfg["max_message_length"] = 40
+    sim.cfg["max_items"] = 1
+    sim.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    sim.add_filter("binary_sensor.b", "on", device_id="b", fan_id="fan.b", fan_name="Beta")
+    result = sim.daily()
+    assert "• Alfa" in result["summary_message"]
+    assert "• Beta" not in result["summary_message"]
+    assert "ďalších 1" in result["summary_message"]
+    assert len(result["summary_message"]) > 40
+
+
+def test_b11_live_condition_blocks_send_after_state_change():
+    sim = FilterSim()
+    sim.cfg["notify_services"] = ["notify.mobile_app_phone"]
+    sim.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    sim.trigger = {"id": "became_on", "entity_id": "binary_sensor.a"}
+    first = sim.evaluate()
+    assert first["send_mobile"] is True
+    assert first["live_send_ok"] is True
+    sim.entities["binary_sensor.a"]["state"] = "off"
+    assert sim.render_condition(sim.live_send_cond, first) is False
+    if sim.render_condition(sim.mobile_cond, first) and sim.render_condition(sim.live_send_cond, first):
+        sim.sent.append({"service": "notify.mobile_app_phone", "message": first["mobile_message"]})
+    assert sim.sent == []
+
+    persistent = FilterSim()
+    persistent.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    persistent.trigger = {"id": "became_on", "entity_id": "binary_sensor.a"}
+    ready = persistent.evaluate()
+    assert ready["send_persistent"] is True
+    persistent.entities["binary_sensor.a"]["state"] = "off"
+    assert persistent.render_condition(persistent.persistent_cond, ready) is False
+    if persistent.render_condition(persistent.persistent_cond, ready):
+        persistent.persistent[ready["persistent_notification_id"]] = {"message": ready["summary_message"]}
+    assert persistent.persistent == {}
+
+
+def test_b12_availability_restore_to_off_cleans_without_new_alert():
+    sim = FilterSim()
+    sim.add_filter("binary_sensor.a", "on", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    first = sim.daily()
+    nid = first["persistent_notification_id"]
+    sim.entities["binary_sensor.a"]["state"] = "unavailable"
+    sim.entities["binary_sensor.a"]["state"] = "off"
+    restored = sim.became_off("binary_sensor.a")
+    assert restored["send_persistent"] is False
+    assert restored["send_mobile"] is False
+    assert restored["dismiss_persistent"] is True
+    assert nid not in sim.persistent
+
+    on_restore = FilterSim()
+    on_restore.cfg["notify_services"] = ["notify.mobile_app_phone"]
+    on_restore.add_filter("binary_sensor.a", "unavailable", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    on_restore.entities["binary_sensor.a"]["state"] = "on"
+    on_restore.trigger = {"id": "became_on", "entity_id": "binary_sensor.a"}
+    data = load_blueprint_data()
+    assert data["triggers"][0]["from"] == "off"
+    result = on_restore.run_actions()
+    # Trigger config still requires off -> on, so restore to on is outside immediate policy.
+    assert data["triggers"][0]["from"] == "off"
+
+
+def test_b13_empty_list_and_fallback_cleanup_are_independent():
+    empty = FilterSim()
+    empty.cfg["sensors"] = []
+    nid = "filter_replace_automation_filter_monitor_a"
+    empty.persistent[nid] = {"title": "Výmena filtra", "message": "stará"}
+    empty.persistent["filter_replace"] = {"title": "Legacy", "message": "cudzia"}
+    result = empty.daily()
+    assert result["filter_eval"]["monitored"] == 0
+    assert result["eval_reliable"] is False
+    assert result["dismiss_persistent"] is False
+    assert nid in empty.persistent
+    assert "filter_replace" in empty.persistent
+
+    mobile = FilterSim()
+    mobile.cfg["notify_services"] = ["notify.mobile_app_phone"]
+    mobile.add_filter("binary_sensor.a", "unavailable", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    mobile.persistent[nid] = {"title": "Výmena filtra", "message": "stará"}
+    mobile.persistent["filter_replace"] = {"title": "Legacy", "message": "cudzia"}
+    cleaned = mobile.daily()
+    assert cleaned["eval_reliable"] is False
+    assert cleaned["dismiss_persistent"] is True
+    assert nid not in mobile.persistent
+    assert "filter_replace" in mobile.persistent
+
+    disabled = FilterSim()
+    disabled.cfg["use_persistent"] = False
+    disabled.add_filter("binary_sensor.a", "unavailable", device_id="a", fan_id="fan.a", fan_name="Alfa")
+    disabled.persistent[nid] = {"title": "Výmena filtra", "message": "stará"}
+    gone = disabled.daily()
+    assert gone["dismiss_persistent"] is True
+    assert nid not in disabled.persistent
