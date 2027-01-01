@@ -1,34 +1,103 @@
-# home-assistant-blueprints
-My Home Assistant Blueprints
-# 🪟 Adaptívne tienenie - Home Assistant Blueprint
+# Home Assistant blueprinty
 
-Automatické ovládanie roliet pre viacero miestností na základe jedného senzora osvetlenia.
+Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Zohľadňuje:
-- otváranie ráno, ak je dostatočne svetlo
-- zatváranie večer, ak je málo svetla a okno je zatvorené
-- upozornenie, ak je okno otvorené pri stmievaní
-- zamedzenie otvorenia po západe slnka
-- zdieľaný senzor osvetlenia pre všetky miestnosti
+Aktuálne schválená a zdokumentovaná produkčná verzia je **Adaptívne tienenie V3.2**.
 
-## 📥 Import do Home Assistant
+## Princíp projektu
 
-1. Otvorte **Home Assistant → Nastavenia → Automations & Scenes → Blueprints**
-2. Kliknite **Import Blueprint**
-3. Vložte URL: https://raw.githubusercontent.com/yourusername/home-assistant-blueprints/main/blueprints/automation/yourusername/adaptive_shading.yaml
-4. Nahradiť `<yourusername>` vaším GitHub používateľským menom.
+Blueprinty v tomto repozitári sú navrhnuté ako natívne Home Assistant automatizácie. Nepotrebujú vytvárať helpery ani ďalšie pomocné entity na uloženie stavu.
 
-## ⚙️ Konfigurácia
+Stav, ktorý automatizácia potrebuje počas behu, ostáva v samotnej automatizácii. Po reštarte Home Assistant sa tento behový stav neobnovuje z externého úložiska.
 
-Po importe zadajte:
+## Produkčný adresár a DEV
 
-- **Senzor osvetlenia** – spoločný svetelný senzor (napr. `sensor.senzor_osvetlenia_exterier`)
-- **Miestnosti a zariadenia** – napr.:
-  ```yaml
-  - name: Obývačka
-    window_sensor: binary_sensor.okno_obyvacka
-    cover: cover.roleta_obyvacka
-  - name: Spálňa
-    window_sensor: binary_sensor.okno_spalna
-    cover: cover.roleta_spalna
+| Adresár | Účel |
+| --- | --- |
+| [`blueprints/automation/yanuhr/`](blueprints/automation/yanuhr/) | Produkčné blueprinty určené na import do Home Assistant. |
+| [`DEV/`](DEV/) | Vývojové kópie a offline testy. Tieto súbory nie sú určené na bežný import. |
 
+Importujte vždy produkčný súbor z adresára `blueprints/`. Adresár `DEV/` slúži na revíziu a overenie pred nasadením do produkcie.
+
+## Katalóg blueprintov
+
+Katalóg vychádza z produkčných YAML súborov v tomto repozitári. Nové verzie a údaje o kompatibilite uvádzame iba pri zrevidovaných blueprintoch.
+
+### Zrevidované blueprinty
+
+#### Adaptívne tienenie
+
+- **Názov:** Adaptívne tienenie - viac miestností (zdieľaný svetelný senzor)
+- **Účel:** Automatické ovládanie roliet vo viacerých miestnostiach podľa jedného senzora osvetlenia. Večerné zatiahnutie vychádza z potvrdeného poklesu svetla. Otvorené okno zatiahnutie zablokuje a môže vyvolať súhrnnú notifikáciu.
+- **Verzia:** 3.2.0
+- **Minimálna verzia Home Assistant:** 2025.7.0
+- **Produkčný blueprint:** [`blueprints/automation/yanuhr/adaptive_shading.yaml`](blueprints/automation/yanuhr/adaptive_shading.yaml)
+- **Dokumentácia:** [`docs/adaptive_shading.md`](docs/adaptive_shading.md)
+
+[![Import blueprintu Adaptívne tienenie do Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fyanuhr%2Fhome-assistant-blueprints%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fyanuhr%2Fadaptive_shading.yaml)
+
+Priamy odkaz na import:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/adaptive_shading.yaml
+```
+
+### Ďalšie produkčné blueprinty
+
+Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba názov, stručný účel podľa produkčného YAML a odkaz na súbor.
+
+| Názov | Účel | Produkčný blueprint |
+| --- | --- | --- |
+| Aqara P100 Mailbox Notification | Detekcia aktivity schránky zo senzora Aqara P100 cez Zigbee2MQTT a odoslanie mobilnej notifikácie. | [`aqara_p100_mailbox_notification.yaml`](blueprints/automation/yanuhr/aqara_p100_mailbox_notification.yaml) |
+| Battery Monitor v5 – Simple iOS Daily | Denná súhrnná notifikácia vybraných batérií na iPhone. | [`battery_life.yaml`](blueprints/automation/yanuhr/battery_life.yaml) |
+| Kontextové vyhodnocovanie vchodových dverí (V1) | Klasifikácia jedného cyklu vchodových dverí a voliteľné notifikácie podľa typu udalosti. | [`door_context.yaml`](blueprints/automation/yanuhr/door_context.yaml) |
+| Monitorovanie stavu smart zámkov | Notifikácie pri zmene stavu zámkov, vrátane odomknutia, zamknutia a zaseknutia. | [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) |
+| Frigate – mobilné notifikácie (eventy) | Mobilné notifikácie pri udalostiach z Frigate podľa kamery, štítku, zóny a závažnosti. | [`frigate_notifications.yaml`](blueprints/automation/yanuhr/frigate_notifications.yaml) |
+| Automatické riadenie odvlhčovača s hysteréziou | Zapínanie a vypínanie odvlhčovača podľa senzora vlhkosti s dvoma prahmi. | [`humidity_dehumidifier.yaml`](blueprints/automation/yanuhr/humidity_dehumidifier.yaml) |
+| Ovládanie zámkov hlasom (priamy príkaz) | Ovládanie zámkov presnými hlasovými príkazmi a následná notifikácia. | [`lock_control_tts.yaml`](blueprints/automation/yanuhr/lock_control_tts.yaml) |
+| Monitorovanie dverí | Notifikácie pri otvorení alebo zatvorení dverí. | [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml) |
+| Monitorovanie okien | Notifikácie pri otvorení alebo zatvorení okien. | [`open_close_windows.yaml`](blueprints/automation/yanuhr/open_close_windows.yaml) |
+| Autonómne osvetlenie (FP2 + PIR) | Osvetlenie miestnosti podľa kombinácie senzorov prítomnosti FP2 a PIR. | [`presence-based_light_control.yaml`](blueprints/automation/yanuhr/presence-based_light_control.yaml) |
+| Upozornenie na výmenu filtra (fan-name / HA 2026.1) - stable v6 – iOS compact device names | Notifikácie, keď senzor výmeny filtra hlási potrebu výmeny. | [`replace_filter_air_purifier.yaml`](blueprints/automation/yanuhr/replace_filter_air_purifier.yaml) |
+| Upozornenie na zadymenie | Notifikácie pri detekcii dymu a jeho zániku, voliteľne s alarmovou akciou. | [`smoke_detectors.yaml`](blueprints/automation/yanuhr/smoke_detectors.yaml) |
+| Test iOS notifikácií (filter / static A-B-C) | Testovacie odoslanie troch statických notifikácií na overenie zobrazenia na iPhone. | [`test_ios_filter_notifications.yaml`](blueprints/automation/yanuhr/test_ios_filter_notifications.yaml) |
+| Testovanie hlásení detektorov dymu | Testovacia simulácia hlásenia zadymenia bez aktivácie reálnych senzorov. | [`test_smoke_notification.yaml`](blueprints/automation/yanuhr/test_smoke_notification.yaml) |
+| Hlasové ovládanie roliet (SK) | Hlasové príkazy na otvorenie, zatvorenie alebo nastavenie roliet a TTS odpoveď. | [`voice_shades_control.yaml`](blueprints/automation/yanuhr/voice_shades_control.yaml) |
+| Weather Voice Assistant (Slovak - autodetect) | Slovenská hlasová odpoveď o počasí cez aktívny Assist Satellite. | [`voice_weather_sk.yaml`](blueprints/automation/yanuhr/voice_weather_sk.yaml) |
+| Zigbee2MQTT Doorbell to Assist Satellites | Prehratie zvonenia na vybraných Assist Satellite zariadeniach po stlačení Zigbee2MQTT tlačidla. | [`z2m_doorbell_assist_satellites.yaml`](blueprints/automation/yanuhr/z2m_doorbell_assist_satellites.yaml) |
+
+## Import do Home Assistant
+
+1. Otvorte **Nastavenia → Automatizácie a scény → Blueprinty**.
+2. Zvoľte **Importovať blueprint**.
+3. Vložte URL produkčného YAML súboru z tohto repozitára.
+
+Pre Adaptívne tienenie použite:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/adaptive_shading.yaml
+```
+
+Home Assistant si zapamätá URL, z ktorej bol blueprint importovaný. Pri ďalšej aktualizácii preto znova importujte ten istý produkčný odkaz.
+
+## Verzovanie
+
+Každý zrevidovaný blueprint má vlastné nezávislé verzovanie podľa [Semantic Versioning](https://semver.org/).
+
+Formát Git tagu:
+
+```text
+<nazov-blueprintu>-v<major>.<minor>.<patch>
+```
+
+Aktuálne vydanie Adaptívneho tienenia:
+
+```text
+adaptive-shading-v3.2.0
+```
+
+Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
+
+## Licencia
+
+Repozitár je dostupný pod licenciou MIT. Úplné znenie je v súbore [LICENSE.txt](LICENSE.txt).
