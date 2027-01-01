@@ -278,11 +278,11 @@ actions:
           {{ '' }}
         {%- endif -%}
       group_door: >-
-        {{ run_id in ['door_open', 'door_close']
+        {{ (group_seconds | int(0) > 0)
+           and run_id == 'door_close'
            and (lock_id | length > 0)
-           and lock_state in ['locked', 'unlocked']
-           and door_state in ['on', 'off']
-           and not (door_state == 'on' and lock_state == 'locked')
+           and lock_state == 'locked'
+           and door_state == 'off'
            and ((trigger_ts | float(0) - lock_changed | float(0)) | abs <= (group_seconds | int(0))) }}
       suppress_passage: >-
         {{ (lock_id | length > 0)

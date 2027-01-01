@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1**, **Automatické riadenie odvlhčovača V1.1.0** a **Upozornenie na výmenu filtra V7.1.0**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1**, **Automatické riadenie odvlhčovača V1.1.0**, **Upozornenie na výmenu filtra V7.1.0** a **Door & Lock Monitor V1.0.0**.
 
 ## Princíp projektu
 
@@ -93,6 +93,24 @@ Priamy odkaz na import:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/replace_filter_air_purifier.yaml
 ```
 
+#### Door & Lock Monitor
+
+- **Názov:** Door & Lock Monitor V1.0
+- **Účel:** Monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok. Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí, odomknutí, zaseknutí a voliteľne o nedostupnosti. Zámok neovláda.
+- **Verzia:** 1.0.0
+- **Minimálna verzia Home Assistant:** 2024.10.0
+- **Produkčný blueprint:** [`blueprints/automation/yanuhr/door_lock_monitor.yaml`](blueprints/automation/yanuhr/door_lock_monitor.yaml)
+- **Dokumentácia:** [`docs/door_lock_monitor.md`](docs/door_lock_monitor.md)
+- **Predchádzajúce alternatívy:** [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) a [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml)
+
+[![Import blueprintu Door & Lock Monitor do Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fyanuhr%2Fhome-assistant-blueprints%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fyanuhr%2Fdoor_lock_monitor.yaml)
+
+Priamy odkaz na import:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/door_lock_monitor.yaml
+```
+
 ### Ďalšie produkčné blueprinty
 
 Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba názov, stručný účel podľa produkčného YAML a odkaz na súbor.
@@ -101,10 +119,10 @@ Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba n
 | --- | --- | --- |
 | Aqara P100 Mailbox Notification | Detekcia aktivity schránky zo senzora Aqara P100 cez Zigbee2MQTT a odoslanie mobilnej notifikácie. | [`aqara_p100_mailbox_notification.yaml`](blueprints/automation/yanuhr/aqara_p100_mailbox_notification.yaml) |
 | Kontextové vyhodnocovanie vchodových dverí (V1) | Klasifikácia jedného cyklu vchodových dverí a voliteľné notifikácie podľa typu udalosti. | [`door_context.yaml`](blueprints/automation/yanuhr/door_context.yaml) |
-| Monitorovanie stavu smart zámkov | Notifikácie pri zmene stavu zámkov, vrátane odomknutia, zamknutia a zaseknutia. | [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) |
+| Monitorovanie stavu smart zámkov | Predchádzajúca alternatíva pre notifikácie zámkov. Nové inštalácie používajú Door & Lock Monitor. | [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) |
 | Frigate – mobilné notifikácie (eventy) | Mobilné notifikácie pri udalostiach z Frigate podľa kamery, štítku, zóny a závažnosti. | [`frigate_notifications.yaml`](blueprints/automation/yanuhr/frigate_notifications.yaml) |
 | Ovládanie zámkov hlasom (priamy príkaz) | Ovládanie zámkov presnými hlasovými príkazmi a následná notifikácia. | [`lock_control_tts.yaml`](blueprints/automation/yanuhr/lock_control_tts.yaml) |
-| Monitorovanie dverí | Notifikácie pri otvorení alebo zatvorení dverí. | [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml) |
+| Monitorovanie dverí | Predchádzajúca alternatíva pre notifikácie dverí. Nové inštalácie používajú Door & Lock Monitor. | [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml) |
 | Monitorovanie okien | Notifikácie pri otvorení alebo zatvorení okien. | [`open_close_windows.yaml`](blueprints/automation/yanuhr/open_close_windows.yaml) |
 | Autonómne osvetlenie (FP2 + PIR) | Osvetlenie miestnosti podľa kombinácie senzorov prítomnosti FP2 a PIR. | [`presence-based_light_control.yaml`](blueprints/automation/yanuhr/presence-based_light_control.yaml) |
 | Upozornenie na zadymenie | Notifikácie pri detekcii dymu a jeho zániku, voliteľne s alarmovou akciou. | [`smoke_detectors.yaml`](blueprints/automation/yanuhr/smoke_detectors.yaml) |
@@ -144,6 +162,12 @@ Pre Upozornenie na výmenu filtra použite:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/replace_filter_air_purifier.yaml
 ```
 
+Pre Door & Lock Monitor použite:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/door_lock_monitor.yaml
+```
+
 Home Assistant si zapamätá URL, z ktorej bol blueprint importovaný. Pri ďalšej aktualizácii preto znova importujte ten istý produkčný odkaz.
 
 ## Verzovanie
@@ -163,6 +187,7 @@ adaptive-shading-v3.2.1
 battery-monitor-v6.1.0
 humidity-dehumidifier-v1.1.0
 replace-filter-air-purifier-v7.1.0
+door-lock-monitor-v1.0.0
 ```
 
 Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
