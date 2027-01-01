@@ -1,0 +1,5 @@
+# Development-only dependencies for offline DEV blueprint tests.
+# Not required by Home Assistant.
+jinja2>=3.1.0
+pyyaml>=6.0
+pytest>=8.0.0

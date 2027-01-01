@@ -1,7 +1,8 @@
-# Adaptívne tienenie — viac miestností, zdieľaný lux senzor.
+# Adaptívne tienenie V2.1 — viac miestností, zdieľaný lux senzor.
 # Kontrolér: jeden dlho bežiaci scan (mode: single), interný stav DAY/DUSK/NIGHT.
-# Bez povinných helperov. Voliteľný input_text uchová stav cez reštart.
-# Min HA: 2025.4.0 (premenné v repeat aktualizujú vonkajší scope).
+# Natívne dict/list počas behu. Voliteľný input_text uchová kompaktný stav cez reštart.
+# Bez helpera sa po reštarte pending rolety nerekonštruujú a večerný pohyb je konzervatívny.
+# Min HA: 2025.4.0
 
 blueprint:
   name: Adaptívne tienenie - viac miestností (zdieľaný svetelný senzor)
@@ -15,6 +16,9 @@ blueprint:
 
     Existujúce vstupy lux_sensor, morning_trigger_time, notification_services a room_config
     ostávajú zachované. Nové vstupy majú predvolené hodnoty.
+
+    Bez helpera po reštarte kontrolér nerekonštruuje čakajúce rolety z kombinácie
+    otvoreného okna a vytiahnutej rolety a vo večernom okne nevykoná nejednoznačný pohyb.
   domain: automation
   homeassistant:
     min_version: 2025.4.0
@@ -168,7 +172,7 @@ blueprint:
         state_helper:
           name: Voliteľný helper stavu
           description: >
-            Voliteľný input_text (max. 255 znakov) na uchovanie režimu, notifikácií,
+            Voliteľný input_text (max. 255 znakov) na uchovanie cyklu, režimu, notifikácií,
             čakajúcich roliet a manuálnych zásahov cez reštart. Prázdne = bez helpera.
           default: ""
           selector:
@@ -203,7 +207,7 @@ actions:
   - variables:
       lux_sensor_id: !input lux_sensor
       morning_time: !input morning_trigger_time
-      rooms: !input room_config
+      rooms_raw: !input room_config
       notification_services: !input notification_services
       lux_close: !input lux_close_threshold
       lux_open: !input lux_open_threshold
@@ -217,6 +221,8 @@ actions:
       window_settle: !input window_settle
       state_helper: !input state_helper
       debug_mode: !input debug_mode
+      rooms: >-
+        {{ rooms_raw if rooms_raw is iterable and rooms_raw is not string and rooms_raw is not mapping else [] }}
       dark_confirm_s: >-
         {% set d = dark_confirm %}
         {{ (d.hours | default(0) | int(0)) * 3600 + (d.minutes | default(0) | int(0)) * 60 + (d.seconds | default(0) | int(0)) if d is mapping else 900 }}
@@ -238,29 +244,51 @@ actions:
       window_settle_s: >-
         {% set d = window_settle %}
         {{ (d.hours | default(0) | int(0)) * 3600 + (d.minutes | default(0) | int(0)) * 60 + (d.seconds | default(0) | int(0)) if d is mapping else 30 }}
+      cover_settle_s: 60
       notify_list: >-
         {% if notification_services is string %}
           {{ [notification_services] if notification_services else [] }}
         {% else %}
           {{ notification_services | default([], true) }}
         {% endif %}
+      lux_close_n: >-
+        {% set c = lux_close | float(600) %}
+        {% set o = lux_open | float(800) %}
+        {{ 600 if c >= o else c }}
+      lux_open_n: >-
+        {% set c = lux_close | float(600) %}
+        {% set o = lux_open | float(800) %}
+        {{ 800 if c >= o else o }}
+      helper_max: >-
+        {% if state_helper %}
+          {{ state_attr(state_helper, 'max') | int(255) }}
+        {% else %}
+          255
+        {% endif %}
 
   - variables:
+      cycle_id: >-
+        {% set hms = now().strftime('%H:%M:%S') %}
+        {{ (now() - timedelta(days=1)).strftime('%Y-%m-%d') if hms < morning_time else now().strftime('%Y-%m-%d') }}
       restored: >-
-        {% if state_helper and has_value(state_helper) and states(state_helper) not in ['unknown', 'unavailable', '', 'none'] %}
-          {% set raw = states(state_helper) %}
-          {% if raw.startswith('v1|') %}
-            {% set p = raw.split('|') %}
+        {% set raw = states(state_helper) if state_helper else '' %}
+        {% set max_len = helper_max | int(255) %}
+        {% if state_helper and raw not in ['unknown', 'unavailable', '', 'none'] and raw | length <= max_len %}
+          {% set data = raw | from_json if raw[:1] == '{' else none %}
+          {% if data is mapping and data.v | int(0) == 2 and data.c and data.m in ['DAY', 'DUSK', 'NIGHT'] %}
             {{ {
               'ok': true,
-              'op_mode': p[1] if p | length > 1 else 'DAY',
-              'light_phase': p[2] if p | length > 2 else 'neutral',
-              'pre': p[3] if p | length > 3 else '',
-              'fin': p[4] if p | length > 4 else '',
-              'pending': p[5] if p | length > 5 else '',
-              'done': p[6] if p | length > 6 else '',
-              'hold': p[7] if p | length > 7 else '',
-              'night_close': p[8] if p | length > 8 else '0'
+              'cycle': data.c,
+              'op_mode': data.m,
+              'light_phase': data.ph | default('neutral'),
+              'pending': data.P | default([]),
+              'done': data.D | default([]),
+              'hold': data.H | default([]),
+              'pre': data.pre | default([]),
+              'fin': data.fin | default([]),
+              'pre_sent_at': data.pt | default(0) | float(0),
+              'night_close': data.ns | default(0) | int(0),
+              'final_due_at': data.fd | default(0) | float(0)
             } }}
           {% else %}
             {{ {'ok': false} }}
@@ -269,60 +297,58 @@ actions:
           {{ {'ok': false} }}
         {% endif %}
       boot: >-
-        {% set now_hms = now().strftime('%H:%M:%S') %}
-        {% set next_setting = as_local(as_datetime(state_attr('sun.sun', 'next_setting'))) %}
-        {% set dusk_started = next_setting.date() != now().date() or now() >= (next_setting - timedelta(seconds=dusk_lead_s | int(7200))) %}
-        {% set lux_raw = states(lux_sensor_id) %}
-        {% set lux_ok = is_number(lux_raw) %}
-        {% set lux = lux_raw | float if lux_ok else none %}
-        {% set ns = namespace(closed=true) %}
-        {% for room in rooms %}
-          {% if states(room.cover) not in ['closed', 'closing'] %}
-            {% set ns.closed = false %}
-          {% endif %}
-        {% endfor %}
-        {% if restored.ok %}
+        {% set hms = now().strftime('%H:%M:%S') %}
+        {% set next_raw = state_attr('sun.sun', 'next_setting') %}
+        {% set next_setting = as_local(as_datetime(next_raw)) if next_raw not in [none, '', 'unknown', 'unavailable'] else none %}
+        {% set dusk_started = false %}
+        {% if next_setting %}
+          {% set dusk_started = next_setting.date() != now().date() or now() >= (next_setting - timedelta(seconds=dusk_lead_s | int(7200))) %}
+        {% endif %}
+        {% if restored.ok and restored.cycle == cycle_id %}
           {{ restored.op_mode }}
-        {% elif now_hms < morning_time %}
-          NIGHT
-        {% elif dusk_started and ns.closed and (not lux_ok or lux < (lux_open | float(800))) %}
+        {% elif hms < morning_time %}
           NIGHT
         {% elif dusk_started %}
           DUSK
         {% else %}
           DAY
         {% endif %}
+      helper_ok: "{{ restored.ok and restored.cycle == cycle_id }}"
 
   - variables:
       op_mode: "{{ boot }}"
-      light_phase: "{{ restored.light_phase if restored.ok else 'neutral' }}"
+      light_phase: "{{ restored.light_phase if helper_ok else 'neutral' }}"
       dark_since: 0
       bright_since: 0
       notify_since: 0
       night_dark_since: 0
-      pending_csv: "{{ restored.pending if restored.ok else '' }}"
-      done_csv: "{{ restored.done if restored.ok else '' }}"
-      hold_csv: "{{ restored.hold if restored.ok else '' }}"
-      pre_csv: "{{ restored.pre if restored.ok else '' }}"
-      fin_csv: "{{ restored.fin if restored.ok else '' }}"
-      pre_sent_at: 0
-      night_close_started: "{{ true if (restored.ok and restored.night_close == '1') or boot == 'NIGHT' else false }}"
-      final_due_at: 0
-      pending_day_action: ""
-      cooldown_retry_at: 0
-      last_auto_json: "{}"
-      prev_covers_json: "{}"
-      pending_closed_json: "{}"
+      pending: "{{ restored.pending if helper_ok else [] }}"
+      done: "{{ restored.done if helper_ok else [] }}"
+      hold: "{{ restored.hold if helper_ok else [] }}"
+      pre_sent: "{{ restored.pre if helper_ok else [] }}"
+      fin_sent: "{{ restored.fin if helper_ok else [] }}"
+      pre_sent_at: "{{ restored.pre_sent_at if helper_ok else 0 }}"
+      night_close_started: "{{ true if helper_ok and restored.night_close == 1 else false }}"
+      final_due_at: "{{ restored.final_due_at if helper_ok else 0 }}"
+      last_auto: {}
+      prev_covers: {}
+      pending_closed: {}
+      deferred: {}
+      issued: {}
+      persist_blob: ""
+      evening_safe: "{{ true if (not helper_ok and boot in ['DUSK', 'NIGHT']) else false }}"
       allow_commands: false
+      cycle_id: "{{ cycle_id }}"
 
   - if:
       - condition: template
         value_template: "{{ debug_mode }}"
     then:
       - action: logbook.log
+        continue_on_error: true
         data:
           name: Adaptívne tienenie
-          message: "Štart kontroléra, režim={{ op_mode }}, helper={{ 'áno' if restored.ok else 'nie' }}"
+          message: "Štart V2.1, režim={{ op_mode }}, helper={{ 'áno' if helper_ok else 'nie' }}, evening_safe={{ evening_safe }}"
 
   - repeat:
       while:
@@ -339,52 +365,99 @@ actions:
                 bright_since=bright_since | float(0),
                 notify_since=notify_since | float(0),
                 night_dark_since=night_dark_since | float(0),
-                pending=(pending_csv.split(',') | reject('eq','') | list),
-                done=(done_csv.split(',') | reject('eq','') | list),
-                hold=(hold_csv.split(',') | reject('eq','') | list),
-                pre=(pre_csv.split(',') | reject('eq','') | list),
-                fin=(fin_csv.split(',') | reject('eq','') | list),
+                pending=pending if pending is iterable and pending is not string else [],
+                done=done if done is iterable and done is not string else [],
+                hold=hold if hold is iterable and hold is not string else [],
+                pre_sent=pre_sent if pre_sent is iterable and pre_sent is not string else [],
+                fin_sent=fin_sent if fin_sent is iterable and fin_sent is not string else [],
                 pre_sent_at=pre_sent_at | float(0),
                 night_close_started=night_close_started,
                 final_due_at=final_due_at | float(0),
-                pending_day_action=pending_day_action,
-                cooldown_retry_at=cooldown_retry_at | float(0),
                 commands=[],
                 notes=[],
                 pre_windows=[],
                 fin_windows=[],
-                fin_other=[]
+                fin_other=[],
+                notify_pre=false,
+                notify_final=false,
+                evening_safe=evening_safe,
+                cycle_id=cycle_id
               ) %}
               {% set now_ts = now().timestamp() %}
               {% set now_hms = now().strftime('%H:%M:%S') %}
-              {% set last_auto = last_auto_json | from_json %}
-              {% set prev_covers = prev_covers_json | from_json %}
-              {% set pending_closed = pending_closed_json | from_json %}
-              {% set last_auto_ns = namespace(data=last_auto) %}
-              {% set prev_ns = namespace(data=prev_covers) %}
-              {% set closed_ns = namespace(data=pending_closed) %}
+              {% set last_auto_map = last_auto if last_auto is mapping else ((last_auto | from_json) if last_auto is string and last_auto[:1] == '{' else {}) %}
+              {% set prev_map = prev_covers if prev_covers is mapping else ((prev_covers | from_json) if prev_covers is string and prev_covers[:1] == '{' else {}) %}
+              {% set closed_map = pending_closed if pending_closed is mapping else ((pending_closed | from_json) if pending_closed is string and pending_closed[:1] == '{' else {}) %}
+              {% set deferred_map = deferred if deferred is mapping else ((deferred | from_json) if deferred is string and deferred[:1] == '{' else {}) %}
+              {% set issued_map = issued if issued is mapping else ((issued | from_json) if issued is string and issued[:1] == '{' else {}) %}
+              {% set last_auto_ns = namespace(data=last_auto_map) %}
+              {% set prev_ns = namespace(data=prev_map) %}
+              {% set closed_ns = namespace(data=closed_map) %}
+              {% set deferred_ns = namespace(data=deferred_map) %}
+              {% set issued_ns = namespace(data=issued_map) %}
               {% set lux_raw = states(lux_sensor_id) %}
               {% set lux_ok = is_number(lux_raw) %}
               {% set lux = lux_raw | float if lux_ok else none %}
-              {% set next_setting = as_local(as_datetime(state_attr('sun.sun', 'next_setting'))) %}
-              {% set dusk_started = next_setting.date() != now().date() or now() >= (next_setting - timedelta(seconds=dusk_lead_s | int(7200))) %}
+              {% set close_th = lux_close_n | float(600) %}
+              {% set open_th = lux_open_n | float(800) %}
+              {% set next_raw = state_attr('sun.sun', 'next_setting') %}
+              {% set next_setting = as_local(as_datetime(next_raw)) if next_raw not in [none, '', 'unknown', 'unavailable'] else none %}
+              {% set dusk_started = false %}
+              {% if next_setting %}
+                {% set dusk_started = next_setting.date() != now().date() or now() >= (next_setting - timedelta(seconds=dusk_lead_s | int(7200))) %}
+              {% else %}
+                {% set ns.notes = ns.notes + ['sun_unavailable'] %}
+              {% endif %}
+              {% set new_cycle = (now() - timedelta(days=1)).strftime('%Y-%m-%d') if now_hms < morning_time else now().strftime('%Y-%m-%d') %}
+              {% if new_cycle != ns.cycle_id and now_hms >= morning_time %}
+                {% set ns.cycle_id = new_cycle %}
+              {% endif %}
 
               {% for room in rooms %}
-                {% set cstate = states(room.cover) %}
-                {% set pstate = prev_ns.data.get(room.cover, cstate) %}
-                {% if cstate in ['open', 'opening'] and pstate not in ['open', 'opening'] %}
-                  {% set last = last_auto_ns.data.get(room.cover) %}
-                  {% set commanded_open = last is mapping and last.get('dir') == 'open' and (now_ts - (last.get('ts') | float(0))) <= 15 %}
-                  {% if not commanded_open %}
-                    {% if room.name not in ns.hold %}{% set ns.hold = ns.hold + [room.name] %}{% endif %}
-                    {% if ns.op_mode == 'NIGHT' %}
-                      {% set ns.pending = ns.pending | reject('eq', room.name) | list %}
-                      {% if room.name not in ns.done %}{% set ns.done = ns.done + [room.name] %}{% endif %}
+                {% set cover = room.cover | default('') %}
+                {% if cover %}
+                  {% set cstate = states(cover) %}
+                  {% set pstate = prev_ns.data.get(cover, cstate) %}
+                  {% set issued_item = issued_ns.data.get(cover) %}
+                  {% set commanded_open = issued_item is mapping and issued_item.get('dir') == 'open' and (now_ts - (issued_item.get('ts') | float(0))) <= 90 %}
+                  {% if pstate in ['unknown', 'unavailable'] %}
+                    {% set ns.notes = ns.notes + ['cover_recover:' ~ cover] %}
+                  {% elif cstate in ['open', 'opening'] and pstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
+                    {% if not commanded_open %}
+                      {% if cover not in ns.hold %}{% set ns.hold = ns.hold + [cover] %}{% endif %}
+                      {% if ns.op_mode == 'NIGHT' %}
+                        {% set ns.pending = ns.pending | reject('eq', cover) | list %}
+                        {% if cover not in ns.done %}{% set ns.done = ns.done + [cover] %}{% endif %}
+                      {% endif %}
                     {% endif %}
                   {% endif %}
+                  {% if cstate == 'closed' and cover in ns.pending %}
+                    {% set ns.pending = ns.pending | reject('eq', cover) | list %}
+                    {% if cover not in ns.done %}{% set ns.done = ns.done + [cover] %}{% endif %}
+                  {% endif %}
+                  {% if issued_item is mapping %}
+                    {% set reached = (issued_item.get('dir') == 'close' and cstate == 'closed') or (issued_item.get('dir') == 'open' and cstate == 'open') %}
+                    {% if reached %}
+                      {% set issued_ns.data = dict(issued_ns.data, **{cover: none}) %}
+                      {% if issued_item.get('dir') == 'close' and cover not in ns.done %}{% set ns.done = ns.done + [cover] %}{% endif %}
+                    {% elif cstate in ['unknown', 'unavailable'] %}
+                      {% set ns.notes = ns.notes + ['cover_unavailable:' ~ cover] %}
+                    {% elif (now_ts - (issued_item.get('ts') | float(0))) >= 45 and cstate not in ['opening', 'closing'] %}
+                      {% set retries = issued_item.get('retries') | int(0) %}
+                      {% if retries < 2 and cover not in ns.hold and allow_commands and not ns.evening_safe %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': issued_item.get('dir'), 'room': room.name | default(cover), 'reason': 'bounded_retry', 'window_sensor': room.window_sensor | default(''), 'require_window_closed': issued_item.get('dir') == 'close', 'check_settle': false}] %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': issued_item.get('dir'), 'retries': retries + 1}}) %}
+                      {% endif %}
+                    {% endif %}
+                  {% endif %}
+                  {% set prev_ns.data = dict(prev_ns.data, **{cover: cstate}) %}
                 {% endif %}
-                {% set prev_ns.data = dict(prev_ns.data, **{room.cover: cstate}) %}
               {% endfor %}
+              {% set issued_clean = namespace(data={}) %}
+              {% for k, v in issued_ns.data.items() %}
+                {% if v is mapping %}{% set issued_clean.data = dict(issued_clean.data, **{k: v}) %}{% endif %}
+              {% endfor %}
+              {% set issued_ns.data = issued_clean.data %}
 
               {% if not lux_ok %}
                 {% set ns.dark_since = 0 %}
@@ -392,12 +465,12 @@ actions:
                 {% set ns.notify_since = 0 %}
                 {% set ns.night_dark_since = 0 %}
               {% else %}
-                {% if lux < (lux_close | float(600)) %}
+                {% if lux < close_th %}
                   {% if ns.dark_since <= 0 %}{% set ns.dark_since = now_ts %}{% endif %}
                 {% else %}
                   {% set ns.dark_since = 0 %}
                 {% endif %}
-                {% if lux > (lux_open | float(800)) %}
+                {% if lux > open_th %}
                   {% if ns.bright_since <= 0 %}{% set ns.bright_since = now_ts %}{% endif %}
                 {% else %}
                   {% set ns.bright_since = 0 %}
@@ -408,7 +481,7 @@ actions:
                 {% else %}
                   {% set ns.notify_since = 0 %}
                 {% endif %}
-                {% if ns.op_mode == 'DUSK' and lux < (lux_close | float(600)) %}
+                {% if ns.op_mode == 'DUSK' and lux < close_th %}
                   {% if ns.night_dark_since <= 0 %}{% set ns.night_dark_since = now_ts %}{% endif %}
                 {% elif ns.op_mode != 'NIGHT' %}
                   {% set ns.night_dark_since = 0 %}
@@ -420,26 +493,29 @@ actions:
               {% set confirmed_notify = ns.notify_since > 0 and (now_ts - ns.notify_since) >= (notify_confirm_s | float(180)) %}
               {% set confirmed_night = ns.night_dark_since > 0 and (now_ts - ns.night_dark_since) >= (dark_confirm_s | float(900)) %}
 
-              {% if now_hms >= morning_time and ns.op_mode == 'NIGHT' and not dusk_started %}
+              {% if now_hms >= morning_time and not dusk_started and ns.op_mode in ['NIGHT', 'DUSK'] %}
                 {% set ns.op_mode = 'DAY' %}
                 {% set ns.hold = [] %}
                 {% set ns.pending = [] %}
                 {% set ns.done = [] %}
-                {% set ns.pre = [] %}
-                {% set ns.fin = [] %}
+                {% set ns.pre_sent = [] %}
+                {% set ns.fin_sent = [] %}
                 {% set ns.pre_sent_at = 0 %}
                 {% set ns.night_close_started = false %}
                 {% set ns.final_due_at = 0 %}
                 {% set ns.night_dark_since = 0 %}
                 {% set ns.light_phase = 'neutral' %}
+                {% set ns.evening_safe = false %}
+                {% set deferred_ns.data = {} %}
                 {% set ns.notes = ns.notes + ['morning_restore'] %}
               {% endif %}
 
               {% if ns.op_mode == 'DAY' and now_hms >= morning_time and dusk_started %}
                 {% set ns.op_mode = 'DUSK' %}
-                {% set ns.pending_day_action = '' %}
-                {% if lux_ok and lux < (lux_close | float(600)) and ns.night_dark_since <= 0 %}
-                  {% set ns.night_dark_since = now_ts if ns.dark_since <= 0 else ns.dark_since %}
+                {% set ns.hold = [] %}
+                {% set deferred_ns.data = {} %}
+                {% if lux_ok and lux < close_th and ns.night_dark_since <= 0 %}
+                  {% set ns.night_dark_since = now_ts %}
                 {% endif %}
                 {% set ns.notes = ns.notes + ['enter_dusk'] %}
               {% endif %}
@@ -448,171 +524,204 @@ actions:
               {% for room in rooms %}
                 {% set sensor = room.window_sensor | default('') %}
                 {% set wstate = states(sensor) if sensor else '' %}
-                {% set cstate = states(room.cover) %}
-                {% if sensor and wstate == 'on' and cstate not in ['closed', 'closing'] %}
-                  {% set win_ns.open = win_ns.open + [room.name] %}
-                {% elif cstate not in ['closed', 'closing'] and not (sensor and wstate == 'on') %}
-                  {% set win_ns.other = win_ns.other + [room.name] %}
+                {% set cstate = states(room.cover) if room.cover else 'unknown' %}
+                {% if sensor and wstate == 'on' and cstate != 'closed' %}
+                  {% set win_ns.open = win_ns.open + [room.name | default(room.cover)] %}
+                {% elif cstate != 'closed' and not (sensor and wstate == 'on') %}
+                  {% set win_ns.other = win_ns.other + [room.name | default(room.cover)] %}
                 {% endif %}
               {% endfor %}
 
-              {% if allow_commands and ns.op_mode == 'DUSK' and confirmed_notify and ns.pre | length == 0 and win_ns.open | length > 0 %}
+              {% set need_pre = win_ns.open | length > 0 and notify_list | length > 0 %}
+              {% if allow_commands and ns.op_mode == 'DUSK' and confirmed_notify and ns.pre_sent | length == 0 and need_pre %}
                 {% set ns.pre_windows = win_ns.open %}
-                {% set ns.pre = notify_list %}
-                {% set ns.pre_sent_at = now_ts %}
+                {% set ns.notify_pre = true %}
               {% endif %}
 
-              {% if allow_commands and ns.op_mode == 'DUSK' and confirmed_night %}
+              {% set pre_ready = (not need_pre) or (ns.pre_sent | length > 0) %}
+              {% if allow_commands and not ns.evening_safe and ns.op_mode == 'DUSK' and confirmed_night and pre_ready %}
                 {% set ns.op_mode = 'NIGHT' %}
                 {% set ns.hold = [] %}
                 {% set ns.night_close_started = true %}
+                {% set deferred_ns.data = {} %}
                 {% set ns.notes = ns.notes + ['enter_night'] %}
                 {% for room in rooms %}
+                  {% set cover = room.cover | default('') %}
                   {% set sensor = room.window_sensor | default('') %}
                   {% set wstate = states(sensor) if sensor else '' %}
-                  {% set cstate = states(room.cover) %}
-                  {% if cstate in ['closed', 'closing'] %}
-                    {% if room.name not in ns.done %}{% set ns.done = ns.done + [room.name] %}{% endif %}
-                  {% elif sensor and wstate == 'on' %}
-                    {% if room.name not in ns.pending %}{% set ns.pending = ns.pending + [room.name] %}{% endif %}
-                  {% elif sensor and wstate not in ['off'] %}
-                    {% set ns.notes = ns.notes + ['window_unavailable:' ~ room.name] %}
-                  {% elif cstate not in ['unknown', 'unavailable'] %}
-                    {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'close', 'room': room.name, 'reason': 'night_close'}] %}
-                    {% if room.name not in ns.done %}{% set ns.done = ns.done + [room.name] %}{% endif %}
-                    {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                  {% set cstate = states(cover) if cover else 'unknown' %}
+                  {% if cover and cstate == 'closed' %}
+                    {% if cover not in ns.done %}{% set ns.done = ns.done + [cover] %}{% endif %}
+                  {% elif cover and sensor and wstate == 'on' %}
+                    {% if cover not in ns.pending %}{% set ns.pending = ns.pending + [cover] %}{% endif %}
+                  {% elif cover and sensor and wstate != 'off' %}
+                    {% set ns.notes = ns.notes + ['window_unavailable:' ~ cover] %}
+                  {% elif cover and cstate not in ['unknown', 'unavailable', 'closing'] %}
+                    {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover), 'reason': 'night_close', 'window_sensor': sensor, 'require_window_closed': sensor | length > 0, 'check_settle': false}] %}
+                    {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                    {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'close', 'retries': 0}}) %}
                   {% endif %}
                 {% endfor %}
-                {% set gap_at = now_ts %}
+                {% set settle_at = now_ts + (cover_settle_s | float(60)) %}
                 {% if ns.pre_sent_at > 0 %}
-                  {% set gap_at = [now_ts, ns.pre_sent_at + (notify_gap_s | float(300))] | max %}
+                  {% set settle_at = [settle_at, ns.pre_sent_at + (notify_gap_s | float(300))] | max %}
                 {% endif %}
-                {% set ns.final_due_at = gap_at %}
+                {% set ns.final_due_at = settle_at %}
               {% endif %}
 
-              {% if allow_commands and ns.op_mode == 'NIGHT' and ns.night_close_started and ns.final_due_at > 0 and now_ts >= ns.final_due_at and ns.fin | length == 0 %}
+              {% if allow_commands and ns.op_mode == 'NIGHT' and ns.night_close_started and ns.final_due_at > 0 and now_ts >= ns.final_due_at and ns.fin_sent | length == 0 and not ns.notify_pre %}
                 {% if win_ns.open | length > 0 %}
                   {% set ns.fin_windows = win_ns.open %}
                   {% set ns.fin_other = win_ns.other %}
-                  {% set ns.fin = notify_list %}
+                  {% set ns.notify_final = true %}
                 {% endif %}
                 {% set ns.final_due_at = 0 %}
               {% endif %}
 
-              {% if allow_commands and lux_ok and ns.op_mode == 'DAY' %}
+              {% if allow_commands and not ns.evening_safe and lux_ok and ns.op_mode == 'DAY' %}
                 {% if confirmed_dark and ns.light_phase != 'dark' %}
                   {% set ns.light_phase = 'dark' %}
                   {% set ns.hold = [] %}
+                  {% set deferred_ns.data = {} %}
                   {% for room in rooms %}
+                    {% set cover = room.cover | default('') %}
                     {% set sensor = room.window_sensor | default('') %}
                     {% set wstate = states(sensor) if sensor else 'off' %}
-                    {% set cstate = states(room.cover) %}
-                    {% set last = last_auto_ns.data.get(room.cover) %}
+                    {% set cstate = states(cover) if cover else 'unknown' %}
+                    {% set last = last_auto_ns.data.get(cover) %}
                     {% set blocked = last is mapping and last.get('dir') != 'close' and (now_ts - (last.get('ts') | float(0))) < (cooldown_s | float(1800)) %}
-                    {% if room.name not in ns.hold and (not sensor or wstate == 'off') and cstate not in ['closed', 'closing', 'unknown', 'unavailable'] %}
+                    {% if cover and cover not in ns.hold and (not sensor or wstate == 'off') and cstate not in ['closed', 'closing', 'unknown', 'unavailable'] %}
                       {% if blocked %}
-                        {% set ns.pending_day_action = 'close' %}
-                        {% set ns.cooldown_retry_at = (last.get('ts') | float(0)) + (cooldown_s | float(1800)) %}
+                        {% set deferred_ns.data = dict(deferred_ns.data, **{cover: {'action': 'close', 'retry_at': (last.get('ts') | float(0)) + (cooldown_s | float(1800)), 'reason': 'day_dark_transition'}}) %}
                       {% else %}
-                        {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'close', 'room': room.name, 'reason': 'day_dark_transition'}] %}
-                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover), 'reason': 'day_dark_transition', 'window_sensor': sensor, 'require_window_closed': sensor | length > 0, 'check_settle': false}] %}
+                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'close', 'retries': 0}}) %}
                       {% endif %}
                     {% endif %}
                   {% endfor %}
                 {% elif confirmed_bright and ns.light_phase != 'bright' %}
                   {% set ns.light_phase = 'bright' %}
                   {% set ns.hold = [] %}
+                  {% set deferred_ns.data = {} %}
                   {% for room in rooms %}
-                    {% set cstate = states(room.cover) %}
-                    {% set last = last_auto_ns.data.get(room.cover) %}
+                    {% set cover = room.cover | default('') %}
+                    {% set cstate = states(cover) if cover else 'unknown' %}
+                    {% set last = last_auto_ns.data.get(cover) %}
                     {% set blocked = last is mapping and last.get('dir') != 'open' and (now_ts - (last.get('ts') | float(0))) < (cooldown_s | float(1800)) %}
-                    {% if cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
+                    {% if cover and cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
                       {% if blocked %}
-                        {% set ns.pending_day_action = 'open' %}
-                        {% set ns.cooldown_retry_at = (last.get('ts') | float(0)) + (cooldown_s | float(1800)) %}
+                        {% set deferred_ns.data = dict(deferred_ns.data, **{cover: {'action': 'open', 'retry_at': (last.get('ts') | float(0)) + (cooldown_s | float(1800)), 'reason': 'day_bright_transition'}}) %}
                       {% else %}
-                        {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'open', 'room': room.name, 'reason': 'day_bright_transition'}] %}
-                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'open'}}) %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'open', 'room': room.name | default(cover), 'reason': 'day_bright_transition', 'window_sensor': '', 'require_window_closed': false, 'check_settle': false}] %}
+                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'open'}}) %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'open', 'retries': 0}}) %}
                       {% endif %}
                     {% endif %}
                   {% endfor %}
-                {% elif lux >= (lux_close | float(600)) and lux <= (lux_open | float(800)) %}
-                  {% if ns.light_phase in ['dark', 'bright'] %}
-                    {% set ns.light_phase = 'neutral' %}
-                  {% endif %}
-                {% endif %}
-
-                {% if ns.pending_day_action and ns.cooldown_retry_at > 0 and now_ts >= ns.cooldown_retry_at %}
-                  {% if ns.pending_day_action == 'close' and ns.light_phase == 'dark' and lux < (lux_close | float(600)) %}
-                    {% for room in rooms %}
-                      {% set sensor = room.window_sensor | default('') %}
-                      {% set wstate = states(sensor) if sensor else 'off' %}
-                      {% set cstate = states(room.cover) %}
-                      {% if room.name not in ns.hold and (not sensor or wstate == 'off') and cstate not in ['closed', 'closing', 'unknown', 'unavailable'] %}
-                        {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'close', 'room': room.name, 'reason': 'cooldown_reeval_close'}] %}
-                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'close'}}) %}
-                      {% endif %}
-                    {% endfor %}
-                  {% elif ns.pending_day_action == 'open' and ns.light_phase == 'bright' and lux > (lux_open | float(800)) %}
-                    {% for room in rooms %}
-                      {% set cstate = states(room.cover) %}
-                      {% if cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
-                        {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'open', 'room': room.name, 'reason': 'cooldown_reeval_open'}] %}
-                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'open'}}) %}
-                      {% endif %}
-                    {% endfor %}
-                  {% endif %}
-                  {% set ns.pending_day_action = '' %}
-                  {% set ns.cooldown_retry_at = 0 %}
                 {% endif %}
               {% endif %}
 
-              {% if allow_commands and lux_ok and ns.op_mode == 'DUSK' and confirmed_bright and ns.light_phase != 'bright' %}
+              {% if allow_commands and not ns.evening_safe and lux_ok and ns.op_mode in ['DAY', 'DUSK'] %}
+                {% set retry_ns = namespace(data=deferred_ns.data) %}
+                {% for cover, item in deferred_ns.data.items() %}
+                  {% if item is mapping and now_ts >= (item.get('retry_at') | float(0)) %}
+                    {% set room = (rooms | selectattr('cover', 'eq', cover) | list | first) %}
+                    {% set sensor = room.window_sensor | default('') if room else '' %}
+                    {% set wstate = states(sensor) if sensor else 'off' %}
+                    {% set cstate = states(cover) %}
+                    {% set action = item.get('action') %}
+                    {% set phase_ok = (action == 'close' and ns.op_mode == 'DAY' and ns.light_phase == 'dark' and lux_ok and lux < close_th) or (action == 'open' and ns.op_mode in ['DAY', 'DUSK'] and ns.light_phase == 'bright' and lux_ok and lux > open_th) %}
+                    {% if phase_ok and cover not in ns.hold %}
+                      {% if action == 'close' and (not sensor or wstate == 'off') and cstate not in ['closed', 'closing', 'unknown', 'unavailable'] %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover) if room else cover, 'reason': 'cooldown_reeval_close', 'window_sensor': sensor, 'require_window_closed': sensor | length > 0, 'check_settle': false}] %}
+                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'close', 'retries': 0}}) %}
+                      {% elif action == 'open' and cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'open', 'room': room.name | default(cover) if room else cover, 'reason': 'cooldown_reeval_open', 'window_sensor': '', 'require_window_closed': false, 'check_settle': false}] %}
+                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'open'}}) %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'open', 'retries': 0}}) %}
+                      {% endif %}
+                    {% endif %}
+                    {% set retry_ns.data = dict(retry_ns.data, **{cover: none}) %}
+                  {% endif %}
+                {% endfor %}
+                {% set clean_def = namespace(data={}) %}
+                {% for k, v in retry_ns.data.items() %}
+                  {% if v is mapping %}{% set clean_def.data = dict(clean_def.data, **{k: v}) %}{% endif %}
+                {% endfor %}
+                {% set deferred_ns.data = clean_def.data %}
+              {% endif %}
+
+              {% if allow_commands and not ns.evening_safe and lux_ok and ns.op_mode == 'DUSK' and confirmed_bright and ns.light_phase != 'bright' %}
                 {% set ns.light_phase = 'bright' %}
                 {% set ns.hold = [] %}
                 {% for room in rooms %}
-                  {% set cstate = states(room.cover) %}
-                  {% if cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
-                    {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'open', 'room': room.name, 'reason': 'dusk_bright_transition'}] %}
-                    {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'open'}}) %}
+                  {% set cover = room.cover | default('') %}
+                  {% set cstate = states(cover) if cover else 'unknown' %}
+                  {% set last = last_auto_ns.data.get(cover) %}
+                  {% set blocked = last is mapping and last.get('dir') != 'open' and (now_ts - (last.get('ts') | float(0))) < (cooldown_s | float(1800)) %}
+                  {% if cover and cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
+                    {% if blocked %}
+                      {% set deferred_ns.data = dict(deferred_ns.data, **{cover: {'action': 'open', 'retry_at': (last.get('ts') | float(0)) + (cooldown_s | float(1800)), 'reason': 'dusk_bright_transition'}}) %}
+                    {% else %}
+                      {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'open', 'room': room.name | default(cover), 'reason': 'dusk_bright_transition', 'window_sensor': '', 'require_window_closed': false, 'check_settle': false}] %}
+                      {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'open'}}) %}
+                      {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'open', 'retries': 0}}) %}
+                    {% endif %}
                   {% endif %}
                 {% endfor %}
               {% endif %}
 
-              {% if ns.op_mode == 'NIGHT' %}
+              {% if ns.op_mode == 'NIGHT' and not ns.evening_safe %}
                 {% for room in rooms %}
+                  {% set cover = room.cover | default('') %}
                   {% set sensor = room.window_sensor | default('') %}
                   {% set wstate = states(sensor) if sensor else '' %}
-                  {% set cstate = states(room.cover) %}
-                  {% if room.name not in ns.done and room.name not in ns.hold and sensor and wstate == 'on' and cstate not in ['closed', 'closing'] %}
-                    {% if room.name not in ns.pending %}{% set ns.pending = ns.pending + [room.name] %}{% endif %}
+                  {% set cstate = states(cover) if cover else 'unknown' %}
+                  {% if cover and cover not in ns.done and cover not in ns.hold and sensor and wstate == 'on' and cstate != 'closed' %}
+                    {% if cover not in ns.pending %}{% set ns.pending = ns.pending + [cover] %}{% endif %}
                   {% endif %}
                 {% endfor %}
                 {% for room in rooms %}
-                  {% if room.name in ns.pending and room.name not in ns.done %}
+                  {% set cover = room.cover | default('') %}
+                  {% if cover in ns.pending and cover not in ns.done %}
                     {% set sensor = room.window_sensor | default('') %}
-                    {% set wstate = states(sensor) if sensor else 'off' %}
-                    {% set cstate = states(room.cover) %}
+                    {% set wstate = states(sensor) if sensor else '' %}
+                    {% set cstate = states(cover) %}
+                    {% set last_changed = as_timestamp(states[sensor].last_changed) if sensor and states[sensor] is defined else 0 %}
                     {% if wstate != 'off' %}
-                      {% set closed_ns.data = dict(closed_ns.data, **{room.name: 0}) %}
-                    {% else %}
-                      {% set since = closed_ns.data.get(room.name, 0) | float(0) %}
-                      {% if since <= 0 %}
-                        {% set closed_ns.data = dict(closed_ns.data, **{room.name: now_ts}) %}
-                      {% elif allow_commands and (now_ts - since) >= (window_settle_s | float(30)) %}
-                        {% set wstate2 = states(sensor) if sensor else 'off' %}
-                        {% set cstate2 = states(room.cover) %}
-                        {% if ns.op_mode == 'NIGHT' and wstate2 == 'off' and cstate2 not in ['closed', 'closing', 'unknown', 'unavailable'] and room.name not in ns.hold %}
-                          {% set ns.commands = ns.commands + [{'cover': room.cover, 'action': 'close', 'room': room.name, 'reason': 'pending_window_close'}] %}
-                          {% if room.name not in ns.done %}{% set ns.done = ns.done + [room.name] %}{% endif %}
-                          {% set ns.pending = ns.pending | reject('eq', room.name) | list %}
-                          {% set last_auto_ns.data = dict(last_auto_ns.data, **{room.cover: {'ts': now_ts, 'dir': 'close'}}) %}
-                        {% endif %}
+                      {% set closed_ns.data = dict(closed_ns.data, **{cover: 0}) %}
+                    {% elif last_changed and (now_ts - last_changed) < (window_settle_s | float(30)) %}
+                      {% set closed_ns.data = dict(closed_ns.data, **{cover: last_changed}) %}
+                    {% elif allow_commands and wstate == 'off' and (now_ts - last_changed) >= (window_settle_s | float(30)) %}
+                      {% if cstate == 'closed' %}
+                        {% set ns.pending = ns.pending | reject('eq', cover) | list %}
+                        {% if cover not in ns.done %}{% set ns.done = ns.done + [cover] %}{% endif %}
+                      {% elif cstate not in ['unknown', 'unavailable', 'closing'] and cover not in ns.hold %}
+                        {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover), 'reason': 'pending_window_close', 'window_sensor': sensor, 'require_window_closed': true, 'check_settle': true}] %}
+                        {% set last_auto_ns.data = dict(last_auto_ns.data, **{cover: {'ts': now_ts, 'dir': 'close'}}) %}
+                        {% set issued_ns.data = dict(issued_ns.data, **{cover: {'ts': now_ts, 'dir': 'close', 'retries': 0}}) %}
                       {% endif %}
                     {% endif %}
                   {% endif %}
                 {% endfor %}
               {% endif %}
+
+              {% set persist = {
+                'v': 2,
+                'c': ns.cycle_id,
+                'm': ns.op_mode,
+                'ph': ns.light_phase,
+                'P': ns.pending,
+                'D': ns.done,
+                'H': ns.hold,
+                'pre': ns.pre_sent,
+                'fin': ns.fin_sent,
+                'pt': ns.pre_sent_at,
+                'ns': 1 if ns.night_close_started else 0,
+                'fd': ns.final_due_at
+              } %}
 
               {{ {
                 'op_mode': ns.op_mode,
@@ -621,24 +730,29 @@ actions:
                 'bright_since': ns.bright_since,
                 'notify_since': ns.notify_since,
                 'night_dark_since': ns.night_dark_since,
-                'pending_csv': ns.pending | join(','),
-                'done_csv': ns.done | join(','),
-                'hold_csv': ns.hold | join(','),
-                'pre_csv': ns.pre | join(','),
-                'fin_csv': ns.fin | join(','),
+                'pending': ns.pending,
+                'done': ns.done,
+                'hold': ns.hold,
+                'pre_sent': ns.pre_sent,
+                'fin_sent': ns.fin_sent,
                 'pre_sent_at': ns.pre_sent_at,
                 'night_close_started': ns.night_close_started,
                 'final_due_at': ns.final_due_at,
-                'pending_day_action': ns.pending_day_action,
-                'cooldown_retry_at': ns.cooldown_retry_at,
                 'commands': ns.commands,
                 'pre_windows': ns.pre_windows,
                 'fin_windows': ns.fin_windows,
                 'fin_other': ns.fin_other,
+                'notify_pre': ns.notify_pre,
+                'notify_final': ns.notify_final,
                 'notes': ns.notes,
-                'last_auto_json': last_auto_ns.data | to_json,
-                'prev_covers_json': prev_ns.data | to_json,
-                'pending_closed_json': closed_ns.data | to_json,
+                'last_auto': last_auto_ns.data,
+                'prev_covers': prev_ns.data,
+                'pending_closed': closed_ns.data,
+                'deferred': deferred_ns.data,
+                'issued': issued_ns.data,
+                'evening_safe': ns.evening_safe,
+                'cycle_id': ns.cycle_id,
+                'persist': persist,
                 'lux_ok': lux_ok,
                 'lux': lux
               } }}
@@ -651,19 +765,21 @@ actions:
             bright_since: "{{ scan.bright_since }}"
             notify_since: "{{ scan.notify_since }}"
             night_dark_since: "{{ scan.night_dark_since }}"
-            pending_csv: "{{ scan.pending_csv }}"
-            done_csv: "{{ scan.done_csv }}"
-            hold_csv: "{{ scan.hold_csv }}"
-            pre_csv: "{{ scan.pre_csv }}"
-            fin_csv: "{{ scan.fin_csv }}"
+            pending: "{{ scan.pending }}"
+            done: "{{ scan.done }}"
+            hold: "{{ scan.hold }}"
+            pre_sent: "{{ scan.pre_sent }}"
+            fin_sent: "{{ scan.fin_sent }}"
             pre_sent_at: "{{ scan.pre_sent_at }}"
             night_close_started: "{{ scan.night_close_started }}"
             final_due_at: "{{ scan.final_due_at }}"
-            pending_day_action: "{{ scan.pending_day_action }}"
-            cooldown_retry_at: "{{ scan.cooldown_retry_at }}"
-            last_auto_json: "{{ scan.last_auto_json }}"
-            prev_covers_json: "{{ scan.prev_covers_json }}"
-            pending_closed_json: "{{ scan.pending_closed_json }}"
+            last_auto: "{{ scan.last_auto }}"
+            prev_covers: "{{ scan.prev_covers }}"
+            pending_closed: "{{ scan.pending_closed }}"
+            deferred: "{{ scan.deferred }}"
+            issued: "{{ scan.issued }}"
+            evening_safe: "{{ scan.evening_safe }}"
+            cycle_id: "{{ scan.cycle_id }}"
             allow_commands: true
 
         - if:
@@ -671,6 +787,7 @@ actions:
               value_template: "{{ debug_mode and (scan.notes | length > 0 or scan.commands | length > 0) }}"
           then:
             - action: logbook.log
+              continue_on_error: true
               data:
                 name: Adaptívne tienenie
                 message: >-
@@ -680,24 +797,44 @@ actions:
         - repeat:
             for_each: "{{ scan.commands }}"
             sequence:
+              - variables:
+                  cmd: "{{ repeat.item }}"
+                  win_ok: >-
+                    {% set sensor = cmd.window_sensor | default('') %}
+                    {% if cmd.action != 'close' or not cmd.require_window_closed or not sensor %}
+                      true
+                    {% else %}
+                      {{ states(sensor) == 'off' }}
+                    {% endif %}
+                  settle_ok: >-
+                    {% set sensor = cmd.window_sensor | default('') %}
+                    {% if not cmd.check_settle %}
+                      true
+                    {% elif not sensor or states(sensor) != 'off' %}
+                      false
+                    {% else %}
+                      {{ (now().timestamp() - as_timestamp(states[sensor].last_changed)) >= (window_settle_s | float(30)) }}
+                    {% endif %}
               - if:
                   - condition: template
-                    value_template: "{{ repeat.item.action == 'close' and states(repeat.item.cover) not in ['closed', 'closing', 'unknown', 'unavailable'] }}"
+                    value_template: "{{ cmd.action == 'close' and win_ok and settle_ok and states(cmd.cover) not in ['closed', 'closing', 'unknown', 'unavailable'] }}"
                 then:
                   - action: cover.close_cover
+                    continue_on_error: true
                     target:
-                      entity_id: "{{ repeat.item.cover }}"
+                      entity_id: "{{ cmd.cover }}"
               - if:
                   - condition: template
-                    value_template: "{{ repeat.item.action == 'open' and states(repeat.item.cover) not in ['open', 'opening', 'unknown', 'unavailable'] }}"
+                    value_template: "{{ cmd.action == 'open' and states(cmd.cover) not in ['open', 'opening', 'unknown', 'unavailable'] }}"
                 then:
                   - action: cover.open_cover
+                    continue_on_error: true
                     target:
-                      entity_id: "{{ repeat.item.cover }}"
+                      entity_id: "{{ cmd.cover }}"
 
         - if:
             - condition: template
-              value_template: "{{ scan.pre_windows | length > 0 }}"
+              value_template: "{{ scan.notify_pre and scan.pre_windows | length > 0 }}"
           then:
             - repeat:
                 for_each: "{{ notify_list }}"
@@ -709,10 +846,13 @@ actions:
                       message: >-
                         Osvetlenie klesá. Rolety sa večer nezatiahnu v miestnostiach
                         s otvoreným oknom: {{ scan.pre_windows | join(', ') }}.
+            - variables:
+                pre_sent: "{{ notify_list }}"
+                pre_sent_at: "{{ now().timestamp() }}"
 
         - if:
             - condition: template
-              value_template: "{{ scan.fin_windows | length > 0 }}"
+              value_template: "{{ scan.notify_final and scan.fin_windows | length > 0 and not scan.notify_pre }}"
           then:
             - repeat:
                 for_each: "{{ notify_list }}"
@@ -728,18 +868,23 @@ actions:
                         Ďalšie rolety ostali otvorené z iného dôvodu:
                         {{ scan.fin_other | join(', ') }}.
                         {% endif %}
+            - variables:
+                fin_sent: "{{ notify_list }}"
 
+        - variables:
+            persist_next: "{{ scan.persist | to_json }}"
         - if:
             - condition: template
-              value_template: "{{ state_helper | length > 0 }}"
+              value_template: "{{ state_helper | length > 0 and persist_next != persist_blob and persist_next | length <= (helper_max | int(255)) }}"
           then:
             - action: input_text.set_value
               continue_on_error: true
               target:
                 entity_id: "{{ state_helper }}"
               data:
-                value: >-
-                  v1|{{ op_mode }}|{{ light_phase }}|{{ pre_csv }}|{{ fin_csv }}|{{ pending_csv }}|{{ done_csv }}|{{ hold_csv }}|{{ '1' if night_close_started else '0' }}
+                value: "{{ persist_next }}"
+            - variables:
+                persist_blob: "{{ persist_next }}"
 
         - delay:
             seconds: 5
