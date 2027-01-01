@@ -135,7 +135,6 @@ class JinjaController:
             "fin_sent": False,
             "pre_sent_at": 0,
             "night_at": 0,
-            "skip_restart_close": False,
             "boot_pending": True,
             "need_confirm": False,
             "cycle_id": datetime.fromtimestamp(self.ts).strftime("%Y-%m-%d"),
@@ -147,6 +146,7 @@ class JinjaController:
             "lux_open_n": 800,
             "dusk_notify_lux": 800,
             "dark_confirm_s": 900,
+            "night_dark_confirm_s": 300,
             "bright_confirm_s": 900,
             "cooldown_s": 1800,
             "dusk_lead_s": 7200,
@@ -217,7 +217,6 @@ class JinjaController:
         mode = self.boot_mode_tpl.render(**ctx).strip()
         self.vars["cycle_id"] = cycle_id
         self.vars["op_mode"] = mode
-        self.vars["skip_restart_close"] = mode == "NIGHT"
         self.vars["boot_pending"] = True
         self.commands.clear()
         self.notifications.clear()
@@ -239,7 +238,6 @@ class JinjaController:
             "fin_sent",
             "pre_sent_at",
             "night_at",
-            "skip_restart_close",
             "boot_pending",
             "need_confirm",
             "cycle_id",
