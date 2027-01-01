@@ -1,21 +1,23 @@
-# Adaptívne tienenie V3.2
+# Adaptívne tienenie V3.2.1
 
 Adaptívne tienenie ovláda rolety vo viacerých miestnostiach podľa jedného spoločného senzora osvetlenia. Cez deň rolety zaťahuje a vyťahuje podľa potvrdeného svetla. Večer ich zatiahne až po potvrdenej tme, nie podľa pevného času. Ak je v miestnosti otvorené okno, roleta ostane hore a automatizácia môže poslať súhrnnú notifikáciu.
 
-Táto dokumentácia popisuje produkčnú verziu **3.2.0**.
+Táto dokumentácia popisuje produkčnú verziu **3.2.1**.
 
 - Produkčný blueprint: [`blueprints/automation/yanuhr/adaptive_shading.yaml`](../blueprints/automation/yanuhr/adaptive_shading.yaml)
 - Minimálna verzia Home Assistant: **2025.7.0**
-- Git tag: `adaptive-shading-v3.2.0`
+- Git tag: `adaptive-shading-v3.2.1`
 
 ## Hlavné funkcie
 
 - Jedna automatizácia pre viac miestností a jeden zdieľaný lux senzor.
 - Denné ovládanie podľa hysterézie: iná hranica na zatiahnutie a iná na vytiahnutie.
 - Časové potvrdenie osvetlenia, aby krátky mrak alebo záblesk rolety nerozhýbal.
-- Spoločný odstup medzi opačnými automatickými pohybmi.
-- Rešpektovanie ručného ovládania roliet.
+- Oddelené denné a večerné potvrdenie tmy.
+- Spoločný odstup medzi opačnými automatickými pohybmi. Večerné zatiahnutie je z cooldownu vyňaté.
+- Rešpektovanie ručného ovládania roliet počas nepretržitého behu.
 - Večerné okno odvodené od západu slnka. Samotný čas ani západ rolety nezatiahnu.
+- Po reštarte alebo zmene konfigurácie sa večerné zatiahnutie dokončí podľa aktuálnych stavov.
 - V noci sa rolety automaticky nevyťahujú.
 - Voliteľný binárny senzor okna. Otvorené okno zablokuje zatiahnutie danej rolety.
 - Dvojfázové súhrnné notifikácie otvorených okien.
@@ -92,9 +94,10 @@ Povinné bez predvolenej hodnoty sú spoločný senzor osvetlenia a konfiguráci
 | Konfigurácia miestností | — | Zoznam miestností, roliet a voliteľných senzorov okien. |
 | Hranica zatiahnutia | `600` lx | Rolety sa zatiahnu až po potvrdenom poklese pod túto hodnotu. |
 | Hranica vytiahnutia | `800` lx | Rolety sa vytiahnu až po potvrdenom náraste nad túto hodnotu. |
-| Potvrdenie nízkeho osvetlenia | 15 minút | Ako dlho musí ostať svetlo pod hranicou zatiahnutia. |
+| Potvrdenie nízkeho osvetlenia | 15 minút | Denné potvrdenie. Ako dlho musí ostať svetlo pod hranicou zatiahnutia. |
 | Potvrdenie vysokého osvetlenia | 15 minút | Ako dlho musí ostať svetlo nad hranicou vytiahnutia. |
 | Minimálny interval opačného pohybu | 30 minút | Najkratší čas medzi automatickým pohybom v opačnom smere. |
+| Potvrdenie večernej tmy | 5 minút | Večerné potvrdenie tmy pred zatiahnutím. Vstup `night_dark_confirm`. |
 | Začiatok večerného okna pred západom slnka | 2 hodiny | Predstih, v ktorom sa začne večerný kontext. |
 | Hranica predbežného upozornenia | `800` lx | Vo večernom okne spustí predbežnú notifikáciu po potvrdenom poklese. |
 | Potvrdenie predbežného upozornenia | 3 minúty | Ako dlho musí ostať svetlo pod hranicou predbežného upozornenia. |
@@ -130,9 +133,11 @@ Pred ranným časom spustenia automatizácia po štarte Home Assistant začína 
 
 Hranice 600 lx a 800 lx vytvárajú pásmo, v ktorom sa už zvolený svetelný stav nemení. Krátky pohyb okolo jednej hranice preto rolety neprepína tam a späť.
 
-Zatiahnutie alebo vytiahnutie nastane až vtedy, keď osvetlenie ostane za príslušnou hranicou po celý čas potvrdenia. Predvolene je to 15 minút. Ak sa svetlo medzitým vráti, časovač sa vynuluje.
+Cez deň zatiahnutie alebo vytiahnutie nastane až vtedy, keď osvetlenie ostane za príslušnou hranicou po celý čas potvrdenia. Predvolene je to 15 minút. Ak sa svetlo medzitým vráti, časovač sa vynuluje.
 
-Po automatickom pohybe jedným smerom musí pred opačným automatickým pohybom uplynúť cooldown. Predvolene 30 minút. Cooldown je spoločný pre celú automatizáciu.
+Večerné zatiahnutie používa rovnaký dôkaz nepretržitej tmy, ale samostatný čas potvrdenia. Predvolene 5 minút. Ak je pri začiatku večerného okna tma už potvrdená dostatočne dlho, ďalší celý interval sa nečaká.
+
+Po automatickom pohybe jedným smerom musí pred opačným automatickým pohybom uplynúť cooldown. Predvolene 30 minút. Cooldown je spoločný pre celú automatizáciu. Večerné zatiahnutie má z cooldownu výnimku.
 
 ## Manuálne ovládanie roliet
 
@@ -140,8 +145,9 @@ Automatizácia rešpektuje aktuálny stav rolety.
 
 - Ak je roleta už v cieľovom stave, znova ju neposiela.
 - Ak cez deň po zatiahnutí roletu ručne vytiahnete, ostane hore, kým nenastane nová potvrdená zmena svetelnej fázy.
-- Ak v noci roletu ručne vytiahnete, automatizácia ju znova nezatiahne.
+- Ak počas nepretržitého behu v noci roletu ručne vytiahnete, automatizácia ju znova nezatiahne.
 - Roleta v stave `unknown` alebo `unavailable` sa automaticky nepohne.
+- Po reštarte počas tmy nie je možné spoľahlivo rozpoznať predchádzajúci ručný zásah. Vtedy má prednosť požadovaný večerný stav.
 
 ## Večerné zatiahnutie podľa osvetlenia
 
@@ -150,7 +156,7 @@ Večerné okno začína pred západom slnka, predvolene 2 hodiny vopred, a trvá
 Večerné zatiahnutie nastane až keď:
 
 1. beží večerné okno,
-2. osvetlenie ostalo pod hranicou zatiahnutia po dobu potvrdenia,
+2. osvetlenie ostalo pod hranicou zatiahnutia po dobu večerného potvrdenia, predvolene 5 minút,
 3. prípadná predbežná notifikácia otvorených okien už odišla, alebo nebola potrebná.
 
 Až potom automatizácia prejde do režimu NIGHT a zatiahne rolety v miestnostiach so zatvoreným oknom, alebo v miestnostiach bez senzora okna.
@@ -199,15 +205,19 @@ Cez deň samotné zatvorenie okna roletu nezatiahne. Cez deň rozhoduje osvetlen
 
 **Reštart cez deň.** Automatizácia znova načíta aktuálne svetlo a stavy roliet. Rolety hneď neprepína do opačnej polohy.
 
-**Reštart vo večernej tme alebo v noci.** Rolety, ktoré ostali hore, sa pri štarte násilne nezatiahnu. Ak je okno otvorené, roleta môže prejsť do čakania a po zatvorení okna sa zatiahne.
+**Reštart vo večernej tme alebo v noci.** Ochrana `skip_restart_close` už nie je súčasťou blueprintu. Automatizácia začne nové potvrdenie tmy a po jeho splnení dokončí večerné zatiahnutie. Už zatvorená roleta nedostane zbytočný príkaz. Ak je okno otvorené, roleta ostane hore a po zatvorení okna sa zatiahne.
 
-**Reštart pred obnovením lux senzora alebo údaja o slnku.** Automatizácia počká, kým sú tieto údaje dostupné, a až potom dokončí štartovú kontrolu.
+**Reštart alebo zmena konfigurácie počas stmievania.** Ak sa automatizácia znova načíta skôr, ako stihla rolety zatiahnuť, večerný cyklus sa nevynechá. Po novom potvrdení tmy sa zatiahnutie dokončí.
 
-Po reštarte sa neobnovujú interné časovače potvrdenia, cooldown ani príznaky už odoslaných notifikácií. Ďalšie správanie vychádza z aktuálneho času, svetla a stavov zariadení.
+**Reštart pred ranným časom.** Automatické vytiahnutie ostáva zablokované.
+
+**Reštart pred obnovením lux senzora alebo údaja o slnku.** Automatizácia počká, kým sú tieto údaje dostupné, a až potom pokračuje v bežnej logike.
+
+Po reštarte sa neobnovujú interné časovače potvrdenia, cooldown ani príznaky už odoslaných notifikácií. Ďalšie správanie vychádza z aktuálneho času, svetla a stavov zariadení. Pri reštarte počas tmy má prednosť dokončenie večerného zatiahnutia.
 
 ## Kompatibilita s existujúcou konfiguráciou
 
-Verzia 3.2.0 zachováva pôvodné vstupy:
+Verzia 3.2.1 zachováva pôvodné vstupy:
 
 - `lux_sensor`
 - `morning_trigger_time`
@@ -215,6 +225,8 @@ Verzia 3.2.0 zachováva pôvodné vstupy:
 - `room_config`
 
 Konfigurácia miestností ostáva zoznamom objektov s poľami `name`, `cover` a voliteľným `window_sensor`. Existujúcu automatizáciu preto možno aktualizovať bez prepisovania týchto vstupov.
+
+Vstup `dark_confirm` ostáva pre denné ovládanie vrátane uloženej hodnoty. Nový vstup `night_dark_confirm` má predvolených 5 minút.
 
 Voliteľný senzor okna môže ostať nevyplnený. Prázdna hodnota sa správa rovnako ako chýbajúci senzor.
 
@@ -232,13 +244,25 @@ Ak Home Assistant pri importe hlási nižšiu verziu, najprv aktualizujte Home A
 - Jedna automatizácia používa jeden spoločný lux senzor pre všetky svoje miestnosti.
 - Stav okna sa vyhodnocuje iba pri nakonfigurovanom binárnom senzore so stavmi `on` a `off`.
 - Interný behový stav sa po reštarte neobnoví z helperov, pretože helpery blueprint nepoužíva.
-- Pri reštarte vo večernej tme sa otvorené rolety automaticky nedotiahnú, kým nenastane nová potvrdená svetelná zmena alebo zatvorenie čakajúceho okna.
+- Po reštarte sa časovač tmy začne odznova. Kvôli strate rozpracovaného časovača sa však večerný cyklus nevynechá.
+- Pri reštarte počas tmy sa môže výnimočne zatiahnuť aj roleta, ktorú používateľ predtým ručne vytiahol.
 - V režime NIGHT sa rolety automaticky nevyťahujú, ani keď sa vonku rozvidnie.
-- Ručne vytiahnutá roleta v noci ostane hore.
+- Počas nepretržitého behu ostane ručne vytiahnutá roleta v noci hore.
+- Bez helperov nie je možné garantovať, že sa notifikácia po reštarte nezopakuje.
 - Notifikácie vyžadujú správne zadané názvy služieb `notify`.
 - Offline regresné testy overujú šablóny blueprintu. Živý beh v Home Assistant táto dokumentácia ako otestovaný neuvádza.
 
 ## História zmien
+
+### 3.2.1
+
+- Denné a večerné potvrdenie tmy je oddelené. Denný vstup `dark_confirm` ostáva, predvolene 15 minút.
+- Pribudol vstup `night_dark_confirm` s predvolenou hodnotou 5 minút.
+- Mechanizmus `skip_restart_close` bol odstránený.
+- Po reštarte alebo zmene konfigurácie sa večerné zatiahnutie dokončí podľa aktuálnych stavov.
+- Počas nepretržitého behu ostáva rešpektované ručné vytiahnutie rolety.
+- Pri reštarte počas tmy má prednosť dokončenie večerného zatiahnutia.
+- Večerné zatiahnutie má výnimku z cooldownu.
 
 ### 3.2.0
 

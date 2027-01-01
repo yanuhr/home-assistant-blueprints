@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2** a **Battery Monitor V6.1**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1** a **Battery Monitor V6.1**.
 
 ## Princíp projektu
 
@@ -28,8 +28,8 @@ Katalóg vychádza z produkčných YAML súborov v tomto repozitári. Nové verz
 #### Adaptívne tienenie
 
 - **Názov:** Adaptívne tienenie - viac miestností (zdieľaný svetelný senzor)
-- **Účel:** Automatické ovládanie roliet vo viacerých miestnostiach podľa jedného senzora osvetlenia. Večerné zatiahnutie vychádza z potvrdeného poklesu svetla. Otvorené okno zatiahnutie zablokuje a môže vyvolať súhrnnú notifikáciu.
-- **Verzia:** 3.2.0
+- **Účel:** Automatické ovládanie roliet vo viacerých miestnostiach podľa jedného senzora osvetlenia. Denné a večerné zatiahnutie majú oddelené potvrdenie tmy. Po reštarte vo večernej tme sa zatiahnutie dokončí podľa aktuálnych stavov. Otvorené okno zatiahnutie zablokuje a môže vyvolať súhrnnú notifikáciu.
+- **Verzia:** 3.2.1
 - **Minimálna verzia Home Assistant:** 2025.7.0
 - **Produkčný blueprint:** [`blueprints/automation/yanuhr/adaptive_shading.yaml`](blueprints/automation/yanuhr/adaptive_shading.yaml)
 - **Dokumentácia:** [`docs/adaptive_shading.md`](docs/adaptive_shading.md)
@@ -115,7 +115,7 @@ Formát Git tagu:
 Aktuálne vydania zrevidovaných blueprintov:
 
 ```text
-adaptive-shading-v3.2.0
+adaptive-shading-v3.2.1
 battery-monitor-v6.1.0
 ```
 

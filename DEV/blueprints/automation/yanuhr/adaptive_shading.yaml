@@ -444,19 +444,8 @@ actions:
                 {% endif %}
               {% endif %}
 
-              {% if ns.boot_pending and lux_ok and next_setting %}
-                {% if ns.op_mode == 'NIGHT' or (evening_window and lux < close_th) %}
-                  {% for room in rooms %}
-                    {% set cover = room.cover | default('') %}
-                    {% set sensor = room.window_sensor | default('') %}
-                    {% if cover and sensor and states(sensor) == 'on' and states(cover) != 'closed' and cover not in ns.pending %}
-                      {% set ns.pending = ns.pending + [cover] %}
-                    {% endif %}
-                  {% endfor %}
-                {% endif %}
-                {% if ns.op_mode != 'NIGHT' %}
-                  {% set ns.boot_pending = false %}
-                {% endif %}
+              {% if ns.boot_pending and lux_ok and next_setting and ns.op_mode != 'NIGHT' %}
+                {% set ns.boot_pending = false %}
               {% endif %}
 
               {% set win_ns = namespace(open=[]) %}
@@ -589,10 +578,12 @@ actions:
                 {% set ns.fin_sent = true %}
               {% endif %}
 
-              {% set cmd_ns = namespace(data=[]) %}
+              {% set cmd_ns = namespace(data=[], seen=[]) %}
               {% for cmd in ns.commands %}
-                {% if not (ns.op_mode == 'NIGHT' and cmd.action == 'open') %}
+                {% set key = (cmd.cover | default('')) ~ ':' ~ (cmd.action | default('')) %}
+                {% if not (ns.op_mode == 'NIGHT' and cmd.action == 'open') and key not in cmd_ns.seen %}
                   {% set cmd_ns.data = cmd_ns.data + [cmd] %}
+                  {% set cmd_ns.seen = cmd_ns.seen + [key] %}
                 {% endif %}
               {% endfor %}
 

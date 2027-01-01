@@ -270,10 +270,12 @@ def test_restart_evening_open_window_can_become_pending():
     ctl.set_state("binary_sensor.okno_obyvacka", "on")
     ctl.boot()
     ctl.step()
+    assert "cover.obyvacka" not in ctl.vars["pending"]
+    ctl.advance(6 * 60)
+    assert ctl.vars["op_mode"] == "NIGHT"
     assert "cover.obyvacka" in ctl.vars["pending"]
     ctl.set_state("binary_sensor.okno_obyvacka", "off")
-    ctl.advance(16 * 60)
-    ctl.advance(30)
+    ctl.advance(35)
     assert ctl.states("cover.obyvacka") == "closed"
 
 
@@ -703,4 +705,43 @@ def test_hysteresis_cooldown_and_two_phase_notifications_remain():
     ctl.advance(5 * 60)
     assert [n["phase"] for n in ctl.notifications] == ["pre", "final"]
     assert ctl.notifications[-1]["windows"] == ["Obývčka"]
+
+
+def test_restart_window_closes_during_confirm_issues_one_close():
+    ctl = JinjaController(ROOMS)
+    ctl.ts = datetime(2026, 6, 1, 21, 0, 0).timestamp()
+    ctl.set_lux(80)
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    ctl.set_state("cover.obyvacka", "open")
+    ctl.cover_fail.add("cover.obyvacka")
+    ctl.boot()
+    ctl.advance(2 * 60)
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert "cover.obyvacka" not in ctl.vars["pending"]
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+
+    transition = None
+    for _ in range(80):
+        result = ctl.scan()
+        if result["op_mode"] == "NIGHT":
+            transition = result
+            ctl.execute(result)
+            break
+        ctl.execute(result)
+        ctl.ts += 5
+    assert transition is not None
+    oby_closes = [c for c in transition["commands"] if c["cover"] == "cover.obyvacka" and c["action"] == "close"]
+    assert len(oby_closes) == 1
+    keys = [(c["cover"], c["action"]) for c in transition["commands"]]
+    assert len(keys) == len(set(keys))
+    assert ctl.states("cover.obyvacka") == "open"
+
+    later = []
+    for _ in range(12):
+        ctl.ts += 5
+        result = ctl.scan()
+        later.extend([c for c in result["commands"] if c["cover"] == "cover.obyvacka" and c["action"] == "close"])
+        ctl.execute(result)
+    assert later == []
+    assert ctl.states("cover.obyvacka") == "open"
 
