@@ -915,3 +915,123 @@ def test_b06_on_blocked_if_interference_changes(sim):
     assert sim.action_on_ok() is True
     sim.entities["binary_sensor.iz"] = "off"
     assert sim.action_on_ok() is False
+
+
+def test_b07_delayed_fp2_availability_confirms_from_stable_detection(sim):
+    sim.entities.update(
+        {
+            "binary_sensor.z1": "unavailable",
+            "binary_sensor.pir": "off",
+            "cover.win": "closed",
+            "light.target": "off",
+        }
+    )
+    ev = sim.run(apply_dispatch=False)
+    assert sim.rt["initialized"] is True
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert ev["wait_s"] > 8
+
+    sim.ts += 2
+    sim.entities["binary_sensor.z1"] = "on"
+    ev = sim.run(apply_dispatch=False)
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert ev["wait_s"] <= 8.1
+    assert ev["wait_s"] > 1
+    sim.ts += 8
+    ev = sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.entities["light.target"] == "on"
+    assert float(sim.rt["startup_until"]) == 0
+
+    sim.restart()
+    sim.entities.update(
+        {
+            "binary_sensor.z1": "unavailable",
+            "binary_sensor.pir": "off",
+            "cover.win": "closed",
+            "light.target": "off",
+        }
+    )
+    sim.run(apply_dispatch=False)
+    sim.ts += 20
+    sim.entities["binary_sensor.z1"] = "on"
+    ev = sim.run(apply_dispatch=False)
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert ev["wait_s"] <= 8.1
+    sim.ts += 8
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.entities["light.target"] == "on"
+
+
+def test_b07_startup_exception_not_reused_after_init(sim):
+    sim.entities.update(
+        {
+            "binary_sensor.z1": "unavailable",
+            "binary_sensor.pir": "off",
+            "cover.win": "closed",
+            "light.target": "off",
+        }
+    )
+    sim.run(apply_dispatch=False)
+    sim.ts += 2
+    sim.entities["binary_sensor.z1"] = "on"
+    sim.run(apply_dispatch=False)
+    sim.ts += 8
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    leave_until_vacant(sim, keep_pir_on=False)
+    sim.entities["binary_sensor.z1"] = "on"
+    sim.ts += 1
+    sim.run()
+    sim.ts += 10
+    sim.run()
+    assert sim.rt["occ_state"] != "OCCUPIED"
+    assert sim.entities["light.target"] == "off"
+
+
+def test_b08_uncertainty_timeout_does_not_reset_and_block_retry(sim):
+    sim.entities.update(
+        {
+            "binary_sensor.z1": "unavailable",
+            "binary_sensor.pir": "unavailable",
+            "cover.win": "closed",
+            "light.target": "on",
+        }
+    )
+    sim.run()
+    expired = float(sim.rt["uncertainty_deadline"])
+    sim.ts = expired
+    ev = sim.run(ack_light=False)
+    assert sim.rt["occ_state"] == "VACANT"
+    assert ev["desired"] == "off"
+    assert ev.get("dispatch") == "off" or sim.rt["_dispatch"] == "off"
+    first_deadline = float(sim.rt["uncertainty_deadline"])
+    sim.ts += 5
+    ev = sim.run(ack_light=False)
+    assert float(sim.rt["uncertainty_deadline"]) == pytest.approx(first_deadline)
+    assert ev["desired"] == "off"
+    assert ev.get("dispatch") == "off" or sim.rt["_dispatch"] == "off"
+    assert ev["wait_s"] <= 15
+
+
+def test_b09_watchdog_zero_vacancy_delay_restores_on_pir(sim):
+    sim.cfg["main_zone_watchdog_enabled"] = True
+    sim.cfg["main_zone_watchdog_timeout"] = 0.1
+    sim.cfg["vypinacie_oneskorenie"] = 0
+    occupy(sim)
+    sim.entities["binary_sensor.pir"] = "off"
+    sim.ts += 8
+    guard = 0
+    while sim.rt["occ_state"] != "VACANT" and guard < 20:
+        sim.ts += 1
+        sim.run()
+        guard += 1
+    assert sim.rt["occ_state"] == "VACANT"
+    assert sim.rt["vacancy_needs_pir"] is True
+    sim.entities["binary_sensor.pir"] = "on"
+    sim.ts += 1
+    sim.run()
+    assert sim.rt["occ_state"] == "OCCUPIED"
+    assert sim.rt["vacancy_needs_pir"] is False
+    assert sim.entities["light.target"] == "on"

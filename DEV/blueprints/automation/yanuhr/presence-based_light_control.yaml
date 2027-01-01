@@ -1,4 +1,4 @@
-# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V11.1
+# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V11.2
 # Jeden helper-free controller. Obsadenosť: VACANT / OCCUPIED + jeden vacancy countdown.
 # Rozhodnutie vychádza z aktuálnych dôkazov senzorov, nie z evidencie spotreby PIR impulzov.
 # Minimálna verzia HA: 2025.4.0.
@@ -410,6 +410,9 @@ actions:
               {% set hold_ok = z1_on or pir_hold or iz_recent %}
               {% set sensors_incomplete = (not z1_ok) or (pir_cfg and not pir_ok) %}
 
+              {% set uncertainty_expired = ns.uncertainty_deadline > 0 and now_ts >= ns.uncertainty_deadline %}
+              {% set sensors_changed = prev_z1 != '' and (prev_z1 != z1_raw or prev_pir != pir_raw) %}
+
               {% if not ns.initialized %}
                 {% set ns.initialized = true %}
                 {% set ns.startup_until = now_ts + start_confirm %}
@@ -427,6 +430,9 @@ actions:
                   {% set ns.diag_occ = 'init_startup_align' %}
                 {% elif sensors_incomplete %}
                   {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                  {% if not z1_ok %}
+                    {% set ns.startup_until = ns.uncertainty_deadline %}
+                  {% endif %}
                   {% set ns.diag_occ = 'init_uncertain' %}
                 {% else %}
                   {% set ns.occ_state = 'VACANT' %}
@@ -436,52 +442,54 @@ actions:
               {% endif %}
 
               {% if ns.initialized and ns.startup_until > 0 %}
-                {% if not z1_on %}
+                {% if not z1_ok %}
                   {% set ns.startup_fp2_since = 0 %}
-                {% endif %}
-                {% if z1_on and (pir_on or light_on) %}
-                  {% set ns.occ_state = 'OCCUPIED' %}
-                  {% set ns.startup_until = 0 %}
-                  {% set ns.startup_fp2_since = 0 %}
-                  {% set ns.entry_pir_ts = 0 %}
-                  {% set ns.uncertainty_deadline = 0 %}
-                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
-                  {% set ns.diag_occ = 'init_occupied' %}
-                {% elif z1_on and not light_on %}
-                  {% if ns.startup_fp2_since <= 0 %}{% set ns.startup_fp2_since = now_ts %}{% endif %}
-                  {% if (now_ts - ns.startup_fp2_since) >= start_confirm
-                      and (ns.startup_fp2_since + start_confirm) <= (ns.startup_until + 0.01) %}
+                  {% if now_ts >= ns.startup_until or uncertainty_expired %}
+                    {% set ns.startup_until = 0 %}
+                    {% set ns.diag_occ = 'init_uncertain' %}
+                  {% endif %}
+                {% else %}
+                  {% set first_fp2_eval = ns.startup_until > (now_ts + start_confirm + 0.01) %}
+                  {% if first_fp2_eval %}
+                    {% set ns.startup_until = now_ts + start_confirm %}
+                    {% set ns.diag_occ = 'init_startup_fp2' if z1_on and not light_on else ns.diag_occ %}
+                  {% endif %}
+                  {% if not z1_on %}
+                    {% set ns.startup_fp2_since = 0 %}
+                  {% endif %}
+                  {% if z1_on and (pir_on or light_on) %}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.startup_until = 0 %}
                     {% set ns.startup_fp2_since = 0 %}
                     {% set ns.entry_pir_ts = 0 %}
                     {% set ns.uncertainty_deadline = 0 %}
+                    {% set ns.vacancy_needs_pir = false %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied' %}
-                  {% elif now_ts >= ns.startup_until %}
-                    {% set ns.startup_until = 0 %}
-                    {% set ns.startup_fp2_since = 0 %}
-                    {% if sensors_incomplete %}
-                      {% if ns.uncertainty_deadline <= 0 %}
-                        {% set ns.uncertainty_deadline = now_ts + unc_to %}
-                      {% endif %}
-                      {% set ns.diag_occ = 'init_uncertain' %}
-                    {% else %}
+                  {% elif z1_on and not light_on %}
+                    {% if ns.startup_fp2_since <= 0 %}{% set ns.startup_fp2_since = now_ts %}{% endif %}
+                    {% if (now_ts - ns.startup_fp2_since) >= start_confirm
+                        and (ns.startup_fp2_since + start_confirm) <= (ns.startup_until + 0.01) %}
+                      {% set ns.occ_state = 'OCCUPIED' %}
+                      {% set ns.startup_until = 0 %}
+                      {% set ns.startup_fp2_since = 0 %}
+                      {% set ns.entry_pir_ts = 0 %}
+                      {% set ns.uncertainty_deadline = 0 %}
+                      {% set ns.vacancy_needs_pir = false %}
+                      {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                      {% set ns.diag_occ = 'init_occupied' %}
+                    {% elif now_ts >= ns.startup_until %}
+                      {% set ns.startup_until = 0 %}
+                      {% set ns.startup_fp2_since = 0 %}
                       {% set ns.occ_state = 'VACANT' %}
                       {% set ns.diag_occ = 'vacant' %}
                     {% endif %}
-                  {% endif %}
-                {% elif now_ts >= ns.startup_until %}
-                  {% set ns.startup_until = 0 %}
-                  {% set ns.startup_fp2_since = 0 %}
-                  {% if ns.occ_state != 'OCCUPIED' %}
-                    {% if sensors_incomplete %}
-                      {% if ns.uncertainty_deadline <= 0 %}
-                        {% set ns.uncertainty_deadline = now_ts + unc_to %}
-                      {% endif %}
-                      {% set ns.diag_occ = 'init_uncertain' %}
-                    {% else %}
+                  {% elif first_fp2_eval or now_ts >= ns.startup_until %}
+                    {% set ns.startup_until = 0 %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% if ns.occ_state != 'OCCUPIED' %}
                       {% set ns.occ_state = 'VACANT' %}
+                      {% set ns.uncertainty_deadline = 0 %}
                       {% set ns.diag_occ = 'vacant' %}
                     {% endif %}
                   {% endif %}
@@ -489,27 +497,17 @@ actions:
               {% endif %}
 
               {% if ns.initialized and ns.startup_until <= 0 and ns.occ_state != 'OCCUPIED' %}
-                {% if z1_on and pir_on %}
-                  {% set ns.occ_state = 'OCCUPIED' %}
-                  {% set ns.entry_pir_ts = 0 %}
-                  {% set ns.uncertainty_deadline = 0 %}
-                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
-                  {% set ns.diag_occ = 'occupied' %}
-                {% elif z1_on and light_on and ns.uncertainty_deadline > 0 %}
-                  {% set ns.occ_state = 'OCCUPIED' %}
-                  {% set ns.entry_pir_ts = 0 %}
-                  {% set ns.uncertainty_deadline = 0 %}
-                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
-                  {% set ns.diag_occ = 'occupied' %}
-                {% elif sensors_incomplete %}
-                  {% if ns.uncertainty_deadline <= 0 %}
+                {% if sensors_incomplete %}
+                  {% if ns.uncertainty_deadline <= 0 or (uncertainty_expired and sensors_changed) %}
                     {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                    {% set uncertainty_expired = false %}
                   {% endif %}
                   {% if now_ts >= ns.uncertainty_deadline %}
                     {% set ns.occ_state = 'VACANT' %}
-                    {% set ns.uncertainty_deadline = 0 %}
                     {% set ns.diag_occ = 'vacant' %}
                   {% endif %}
+                {% elif ns.uncertainty_deadline > 0 %}
+                  {% set ns.uncertainty_deadline = 0 %}
                 {% endif %}
               {% endif %}
 
@@ -528,7 +526,7 @@ actions:
                     {% set ns.uncertainty_deadline = 0 %}
                     {% set ns.entry_pir_ts = 0 %}
                   {% elif (not z1_ok) or (pir_cfg and not pir_ok and not z1_on) %}
-                    {% if ns.uncertainty_deadline <= 0 %}
+                    {% if ns.uncertainty_deadline <= 0 or (uncertainty_expired and sensors_changed) %}
                       {% set ns.uncertainty_deadline = now_ts + unc_to %}
                     {% endif %}
                     {% if now_ts >= ns.uncertainty_deadline %}
@@ -572,14 +570,18 @@ actions:
                       {% set ns.vacancy_deadline = 0 %}
                       {% set ns.vacancy_needs_pir = false %}
                       {% set ns.entry_pir_ts = 0 %}
+                      {% set ns.uncertainty_deadline = 0 %}
                       {% set ns.manual_suppress = false %}
                       {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                       {% set ns.diag_occ = 'occupied' %}
                     {% endif %}
-                  {% elif entry_ok %}
+                  {% elif entry_ok or (z1_on and pir_on)
+                      or (z1_on and light_on and ns.uncertainty_deadline > now_ts) %}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.vacancy_deadline = 0 %}
+                    {% set ns.vacancy_needs_pir = false %}
                     {% set ns.entry_pir_ts = 0 %}
+                    {% set ns.uncertainty_deadline = 0 %}
                     {% set ns.manual_suppress = false %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'occupied' %}
@@ -605,6 +607,8 @@ actions:
                 {% set ns.desired = '' %}
               {% elif sensors_incomplete and ns.occ_state != 'OCCUPIED'
                   and ns.uncertainty_deadline > now_ts %}
+                {% set ns.desired = '' %}
+              {% elif ns.startup_until > now_ts and ns.occ_state != 'OCCUPIED' %}
                 {% set ns.desired = '' %}
               {% elif ns.occ_state == 'VACANT' %}
                 {% set ns.desired = 'off' %}
