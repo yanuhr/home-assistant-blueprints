@@ -1,0 +1,86 @@
+# Monitorovanie okien. HA 2026.12.0+.
+# Okamžité notifikácie pri skutočnom otvorení a zatvorení.
+# Bez helperov, časovačov, pollingu a interného stavu.
+
+blueprint:
+  name: Monitorovanie okien
+  description: >
+    Sleduje vybrané okná a pri skutočnom otvorení alebo zatvorení
+    okamžite pošle krátku notifikáciu.
+  domain: automation
+  homeassistant:
+    min_version: 2026.12.0
+
+  input:
+    window_sensors:
+      name: Senzory okien
+      description: Vyberte senzory okien, ktoré chcete monitorovať
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+              device_class: window
+
+    notification_services:
+      name: Notifikačné služby
+      description: >
+        Zadajte názvy notifikačných služieb (napr. notify.mobile_app_iphone_jan).
+        Môžete zadať viacero služieb, každú na nový riadok.
+      default: []
+      selector:
+        text:
+          multiple: true
+
+triggers:
+  - trigger: state
+    entity_id: !input window_sensors
+    from: "off"
+    to: "on"
+    id: opened
+
+  - trigger: state
+    entity_id: !input window_sensors
+    from: "on"
+    to: "off"
+    id: closed
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger is defined
+         and trigger.id in ['opened', 'closed']
+         and trigger.entity_id is defined
+         and trigger.entity_id | length > 0 }}
+
+variables:
+  notification_services: !input notification_services
+
+actions:
+  - variables:
+      notify_services: >-
+        {%- set list = [notification_services] if notification_services is string else (notification_services if notification_services is iterable and notification_services is not string else []) -%}
+        {{- list | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
+      window_name: >-
+        {%- set entity = trigger.entity_id if trigger is defined and trigger.entity_id is defined else '' -%}
+        {%- set name = state_attr(entity, 'friendly_name') if entity else none -%}
+        {{ name | trim if name is string and name | trim else entity }}
+      message: "{{ window_name }}: {{ 'Otvorené' if trigger.id == 'opened' else 'Zatvorené' }}"
+
+  - if:
+      - condition: template
+        value_template: "{{ notify_services | length == 0 }}"
+    then:
+      - stop: "Nie je nakonfigurovaná notifikačná služba"
+
+  - repeat:
+      for_each: "{{ notify_services }}"
+      sequence:
+        - continue_on_error: true
+          action: "{{ repeat.item }}"
+          data:
+            title: "Stav okna"
+            message: "{{ message }}"
+
+mode: queued
+max: 20
