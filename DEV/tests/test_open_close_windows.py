@@ -22,8 +22,7 @@ from homeassistant.helpers.template import Template
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
 BLUEPRINT = ROOT / "blueprints" / "automation" / "yanuhr" / "open_close_windows.yaml"
-PROD_WINDOWS = "blueprints/automation/yanuhr/open_close_windows.yaml"
-PROD_BLOB = "1509d109b2eed5e204c6d620a0e7331c0d689289"
+PROD_WINDOWS = REPO / "blueprints" / "automation" / "yanuhr" / "open_close_windows.yaml"
 
 WINDOW = "binary_sensor.kitchen_window"
 WINDOW_B = "binary_sensor.bedroom_window"
@@ -179,7 +178,7 @@ class WindowSim:
             return {"stopped": "trigger", "sent": [], "vars": {}}
         return self.execute(trigger)
 
-    def execute(self, trigger) -> dict:
+    def execute(self, trigger, skip_conditions=False) -> dict:
         run_vars = {"trigger": trigger} if trigger is not None else {}
         stopped = None
         run_sent: list[dict] = []
@@ -228,7 +227,7 @@ class WindowSim:
                         self.sent.append(payload)
                         run_sent.append(payload)
 
-        if trigger is None or not self.conditions_pass(trigger):
+        if not skip_conditions and self.data.get("conditions") and (trigger is None or not self.conditions_pass(trigger)):
             stopped = "condition"
         else:
             run_steps(self.data["actions"])
@@ -296,9 +295,20 @@ def test_notification_services_are_normalized_and_one_failure_does_not_stop_othe
 
 def test_manual_run_without_trigger_sends_nothing():
     sim = WindowSim(sensors=[WINDOW])
-    result = sim.execute(None)
-    assert result["sent"] == []
-    assert result["stopped"]
+    set_ha_state(WINDOW, "on", friendly_name="Kuchynské okno")
+    manual = sim.execute(None, skip_conditions=True)
+    skipped = sim.execute(SimpleNamespace(platform=None), skip_conditions=True)
+    missing_id = sim.execute(
+        SimpleNamespace(platform="state", entity_id=WINDOW, to_state=SimpleNamespace(state="on")),
+        skip_conditions=True,
+    )
+    assert manual["sent"] == []
+    assert skipped["sent"] == []
+    assert missing_id["sent"] == []
+    assert manual["stopped"]
+    assert skipped["stopped"]
+    assert missing_id["stopped"]
+    assert sim.sent == []
 
 
 def test_startup_unavailable_restore_and_attribute_changes_do_not_notify():
@@ -336,6 +346,8 @@ def test_empty_notification_services_send_nothing():
     assert result["stopped"]
 
 
-def test_production_windows_blueprint_remains_unchanged():
-    blob = subprocess.check_output(["git", "rev-parse", f"HEAD:{PROD_WINDOWS}"], cwd=REPO, text=True).strip()
-    assert blob == PROD_BLOB
+def test_production_windows_blueprint_matches_dev():
+    assert PROD_WINDOWS.read_bytes() == BLUEPRINT.read_bytes()
+    prod_blob = subprocess.check_output(["git", "hash-object", str(PROD_WINDOWS)], cwd=REPO, text=True).strip()
+    dev_blob = subprocess.check_output(["git", "hash-object", str(BLUEPRINT)], cwd=REPO, text=True).strip()
+    assert prod_blob == dev_blob

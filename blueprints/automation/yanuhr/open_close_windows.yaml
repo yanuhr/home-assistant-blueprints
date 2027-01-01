@@ -1,19 +1,26 @@
+# Monitorovanie okien. HA 2026.12.0+.
+# Okamžité notifikácie pri skutočnom otvorení a zatvorení.
+# Bez helperov, časovačov, pollingu a interného stavu.
+
 blueprint:
   name: Monitorovanie okien
   description: >
-    Automatické sledovanie stavu okien a odosielanie notifikácií pri ich otvorení alebo zatvorení.
-    Podporuje viacero okien a notifikačných služieb.
-
+    Sleduje vybrané okná a pri skutočnom otvorení alebo zatvorení
+    okamžite pošle krátku notifikáciu.
   domain: automation
+  homeassistant:
+    min_version: 2026.12.0
+
   input:
     window_sensors:
       name: Senzory okien
       description: Vyberte senzory okien, ktoré chcete monitorovať
       selector:
         entity:
-          domain: binary_sensor
-          device_class: window
           multiple: true
+          filter:
+            - domain: binary_sensor
+              device_class: window
 
     notification_services:
       name: Notifikačné služby
@@ -25,46 +32,58 @@ blueprint:
         text:
           multiple: true
 
-trigger:
-  - platform: state
+triggers:
+  - trigger: state
     entity_id: !input window_sensors
     from: "off"
     to: "on"
+    id: opened
 
-  - platform: state
+  - trigger: state
     entity_id: !input window_sensors
     from: "on"
     to: "off"
+    id: closed
 
-condition: []
+variables:
+  notification_services: !input notification_services
 
-action:
+actions:
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger is not defined
+             or trigger.id is not defined
+             or trigger.id not in ['opened', 'closed']
+             or trigger.entity_id is not defined
+             or trigger.entity_id | length == 0 }}
+    then:
+      - stop: "Chýba platný trigger"
+
   - variables:
-      window_sensors: !input window_sensors
-      notification_services: !input notification_services
+      notify_services: >-
+        {%- set list = [notification_services] if notification_services is string else (notification_services if notification_services is iterable and notification_services is not string else []) -%}
+        {{- list | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
       window_name: >-
-        {% if trigger is defined and trigger.entity_id is defined %}
-          {{ state_attr(trigger.entity_id, 'friendly_name') | default(trigger.entity_id) }}
-        {% else %}
-          Unknown
-        {% endif %}
-      window_state: >-
-        {% if trigger is defined and trigger.to_state is defined and trigger.to_state.state is defined %}
-          {{ 'Otvorené' if trigger.to_state.state == 'on' else 'Zatvorené' }}
-        {% else %}
-          Unknown
-        {% endif %}
+        {%- set entity = trigger.entity_id if trigger is defined and trigger.entity_id is defined else '' -%}
+        {%- set name = state_attr(entity, 'friendly_name') if entity else none -%}
+        {{ name | trim if name is string and name | trim else entity }}
+      message: "{{ window_name }}: {{ 'Otvorené' if trigger.id == 'opened' else 'Zatvorené' }}"
 
   - if:
       - condition: template
-        value_template: "{{ notification_services | length > 0 }}"
+        value_template: "{{ notify_services | length == 0 }}"
     then:
-      - repeat:
-          for_each: "{{ notification_services }}"
-          sequence:
-            - service: "{{ repeat.item }}"
-              data:
-                title: "Stav okna"
-                message: "{{ window_name }}: {{ window_state }}"
+      - stop: "Nie je nakonfigurovaná notifikačná služba"
 
-mode: single
+  - repeat:
+      for_each: "{{ notify_services }}"
+      sequence:
+        - continue_on_error: true
+          action: "{{ repeat.item }}"
+          data:
+            title: "Stav okna"
+            message: "{{ message }}"
+
+mode: queued
+max: 20

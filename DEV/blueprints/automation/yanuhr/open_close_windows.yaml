@@ -45,18 +45,21 @@ triggers:
     to: "off"
     id: closed
 
-conditions:
-  - condition: template
-    value_template: >-
-      {{ trigger is defined
-         and trigger.id in ['opened', 'closed']
-         and trigger.entity_id is defined
-         and trigger.entity_id | length > 0 }}
-
 variables:
   notification_services: !input notification_services
 
 actions:
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger is not defined
+             or trigger.id is not defined
+             or trigger.id not in ['opened', 'closed']
+             or trigger.entity_id is not defined
+             or trigger.entity_id | length == 0 }}
+    then:
+      - stop: "Chýba platný trigger"
+
   - variables:
       notify_services: >-
         {%- set list = [notification_services] if notification_services is string else (notification_services if notification_services is iterable and notification_services is not string else []) -%}
