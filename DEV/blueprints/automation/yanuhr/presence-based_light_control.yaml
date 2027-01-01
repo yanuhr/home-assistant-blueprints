@@ -1,4 +1,4 @@
-# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V11
+# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V11.1
 # Jeden helper-free controller. Obsadenosť: VACANT / OCCUPIED + jeden vacancy countdown.
 # Rozhodnutie vychádza z aktuálnych dôkazov senzorov, nie z evidencie spotreby PIR impulzov.
 # Minimálna verzia HA: 2025.4.0.
@@ -17,7 +17,8 @@ blueprint:
     - Nedávny skutočný PIR pohyb môže doplniť vstup, ak FP2 reaguje neskôr
       a ten pohyb bol zaznamenaný ešte počas vacancy.
     - Samotný PIR bez FP2 novú obsadenosť nezaloží.
-    - Po strate dôveryhodnej prítomnosti beží jeden vacancy countdown.
+    - Potvrdenú obsadenosť drží hlavné FP2 ON aj pri PIR OFF. Vacancy countdown
+      začne až po skutočnej strate dôveryhodnej prítomnosti alebo po aktivovanom watchdoge.
     - Návrat dôveryhodnej prítomnosti pred koncom countdownu session zachová.
 
     **Roleta a čas**
@@ -52,9 +53,9 @@ blueprint:
     interference_zone_sensor:
       name: FP2 senzor prítomnosti (doplnková zóna s nižšou dôveryhodnosťou)
       description: >
-        Voliteľný doplnkový dôkaz. Spolu s PIR môže potvrdiť vstup a krátko udržať
-        obsadenosť. Sama osebe ju neudrží neobmedzene. Nedostupnosť neblokuje
-        hlavnú zónu ani PIR. Prázdne = používa sa len hlavná zóna.
+        Voliteľný doplnkový dôkaz. Platí len spolu s nedávnym skutočným PIR
+        pohybom a len po dobu interference timeout. Dlhé PIR ON bez nového
+        pohybu ju neudrží. Nedostupnosť neblokuje hlavnú zónu ani PIR.
       default: ""
       selector:
         entity:
@@ -279,6 +280,7 @@ actions:
       prev_light: ""
       prev_pir_changed: 0
       prev_z1_changed: 0
+      prev_iz_changed: 0
       wait_timeout: 15
       dispatch_light: ""
       desired_light: ""
@@ -331,8 +333,12 @@ actions:
               {% set cover_open = cover_cfg and cover_raw in ['open', 'opening'] %}
               {% set cover_closed = (not cover_cfg) or cover_raw in ['closed', 'closing'] %}
 
-              {% set z1_changed = as_timestamp(states[zone1_sensor_id].last_changed, 0) if z1_ok else 0 %}
-              {% set pir_changed = as_timestamp(states[pir_sensor_id].last_changed, 0) if pir_cfg and pir_ok else 0 %}
+              {% set z1_obj = states[zone1_sensor_id] if zone1_sensor_id not in [none, '', []] else none %}
+              {% set pir_obj = states[pir_sensor_id] if pir_cfg else none %}
+              {% set iz_obj = states[interference_zone_sensor_id] if iz_cfg else none %}
+              {% set z1_changed = as_timestamp(z1_obj.last_changed, 0) if z1_obj is not none else 0 %}
+              {% set pir_changed = as_timestamp(pir_obj.last_changed, 0) if pir_obj is not none else 0 %}
+              {% set iz_changed = as_timestamp(iz_obj.last_changed, 0) if iz_obj is not none else 0 %}
 
               {% set t_start = allow_time_start %}
               {% set t_end = allow_time_end %}
@@ -395,63 +401,113 @@ actions:
               {% set recent_entry_pir = ns.entry_pir_ts > 0 and (now_ts - ns.entry_pir_ts) <= pir_win %}
               {% set pir_hold = pir_cfg and pir_ok and pir_on and ns.last_pir_motion_ts > 0
                   and (now_ts - ns.last_pir_motion_ts) <= pir_ret %}
-              {% set iz_hold = iz_on and ns.last_pir_motion_ts > 0
+              {% set iz_recent = iz_on and ns.last_pir_motion_ts > 0
                   and (now_ts - ns.last_pir_motion_ts) <= iz_to %}
               {% set entry_ok = (not pir_cfg and z1_on)
                   or (z1_on and pir_on)
                   or (z1_on and recent_entry_pir)
-                  or (iz_on and (pir_on or recent_entry_pir)) %}
-              {% set hold_ok = z1_on or pir_hold or iz_hold %}
-              {% set sensors_ready = z1_ok and ((not pir_cfg) or pir_ok) %}
+                  or iz_recent %}
+              {% set hold_ok = z1_on or pir_hold or iz_recent %}
+              {% set sensors_incomplete = (not z1_ok) or (pir_cfg and not pir_ok) %}
 
               {% if not ns.initialized %}
-                {% if not sensors_ready %}
-                  {% set ns.diag_occ = 'init_waiting_sensors' %}
+                {% set ns.initialized = true %}
+                {% set ns.startup_until = now_ts + start_confirm %}
+                {% if entry_ok or (z1_on and light_on) %}
+                  {% set ns.occ_state = 'OCCUPIED' %}
+                  {% set ns.startup_until = 0 %}
+                  {% set ns.entry_pir_ts = 0 %}
+                  {% set ns.uncertainty_deadline = 0 %}
+                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                  {% set ns.diag_occ = 'init_occupied' %}
+                {% elif z1_on and not light_on %}
+                  {% set ns.startup_fp2_since = now_ts %}
+                  {% set ns.diag_occ = 'init_startup_fp2' %}
+                {% elif light_on and pir_on %}
+                  {% set ns.diag_occ = 'init_startup_align' %}
+                {% elif sensors_incomplete %}
+                  {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                  {% set ns.diag_occ = 'init_uncertain' %}
                 {% else %}
-                  {% set ns.initialized = true %}
-                  {% set ns.startup_until = now_ts + start_confirm %}
-                  {% if entry_ok or (z1_on and light_on) %}
-                    {% set ns.occ_state = 'OCCUPIED' %}
-                    {% set ns.startup_until = 0 %}
-                    {% set ns.entry_pir_ts = 0 %}
-                    {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
-                    {% set ns.diag_occ = 'init_occupied' %}
-                  {% elif z1_on and not light_on %}
-                    {% set ns.startup_fp2_since = now_ts %}
-                    {% set ns.diag_occ = 'init_startup_fp2' %}
-                  {% elif light_on and pir_on %}
-                    {% set ns.diag_occ = 'init_startup_align' %}
-                  {% else %}
-                    {% set ns.occ_state = 'VACANT' %}
-                    {% set ns.startup_until = 0 %}
-                    {% set ns.diag_occ = 'init_vacant' %}
-                  {% endif %}
+                  {% set ns.occ_state = 'VACANT' %}
+                  {% set ns.startup_until = 0 %}
+                  {% set ns.diag_occ = 'init_vacant' %}
                 {% endif %}
               {% endif %}
 
               {% if ns.initialized and ns.startup_until > 0 %}
+                {% if not z1_on %}
+                  {% set ns.startup_fp2_since = 0 %}
+                {% endif %}
                 {% if z1_on and (pir_on or light_on) %}
                   {% set ns.occ_state = 'OCCUPIED' %}
                   {% set ns.startup_until = 0 %}
                   {% set ns.startup_fp2_since = 0 %}
                   {% set ns.entry_pir_ts = 0 %}
+                  {% set ns.uncertainty_deadline = 0 %}
                   {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                   {% set ns.diag_occ = 'init_occupied' %}
                 {% elif z1_on and not light_on %}
                   {% if ns.startup_fp2_since <= 0 %}{% set ns.startup_fp2_since = now_ts %}{% endif %}
-                  {% if (now_ts - ns.startup_fp2_since) >= start_confirm %}
+                  {% if (now_ts - ns.startup_fp2_since) >= start_confirm
+                      and (ns.startup_fp2_since + start_confirm) <= (ns.startup_until + 0.01) %}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.startup_until = 0 %}
                     {% set ns.startup_fp2_since = 0 %}
                     {% set ns.entry_pir_ts = 0 %}
+                    {% set ns.uncertainty_deadline = 0 %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied' %}
+                  {% elif now_ts >= ns.startup_until %}
+                    {% set ns.startup_until = 0 %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% if sensors_incomplete %}
+                      {% if ns.uncertainty_deadline <= 0 %}
+                        {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                      {% endif %}
+                      {% set ns.diag_occ = 'init_uncertain' %}
+                    {% else %}
+                      {% set ns.occ_state = 'VACANT' %}
+                      {% set ns.diag_occ = 'vacant' %}
+                    {% endif %}
                   {% endif %}
                 {% elif now_ts >= ns.startup_until %}
                   {% set ns.startup_until = 0 %}
                   {% set ns.startup_fp2_since = 0 %}
                   {% if ns.occ_state != 'OCCUPIED' %}
+                    {% if sensors_incomplete %}
+                      {% if ns.uncertainty_deadline <= 0 %}
+                        {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                      {% endif %}
+                      {% set ns.diag_occ = 'init_uncertain' %}
+                    {% else %}
+                      {% set ns.occ_state = 'VACANT' %}
+                      {% set ns.diag_occ = 'vacant' %}
+                    {% endif %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+
+              {% if ns.initialized and ns.startup_until <= 0 and ns.occ_state != 'OCCUPIED' %}
+                {% if z1_on and pir_on %}
+                  {% set ns.occ_state = 'OCCUPIED' %}
+                  {% set ns.entry_pir_ts = 0 %}
+                  {% set ns.uncertainty_deadline = 0 %}
+                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                  {% set ns.diag_occ = 'occupied' %}
+                {% elif z1_on and light_on and ns.uncertainty_deadline > 0 %}
+                  {% set ns.occ_state = 'OCCUPIED' %}
+                  {% set ns.entry_pir_ts = 0 %}
+                  {% set ns.uncertainty_deadline = 0 %}
+                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                  {% set ns.diag_occ = 'occupied' %}
+                {% elif sensors_incomplete %}
+                  {% if ns.uncertainty_deadline <= 0 %}
+                    {% set ns.uncertainty_deadline = now_ts + unc_to %}
+                  {% endif %}
+                  {% if now_ts >= ns.uncertainty_deadline %}
                     {% set ns.occ_state = 'VACANT' %}
+                    {% set ns.uncertainty_deadline = 0 %}
                     {% set ns.diag_occ = 'vacant' %}
                   {% endif %}
                 {% endif %}
@@ -470,6 +526,7 @@ actions:
                   {% elif hold_ok and not ns.vacancy_needs_pir %}
                     {% set ns.vacancy_deadline = 0 %}
                     {% set ns.uncertainty_deadline = 0 %}
+                    {% set ns.entry_pir_ts = 0 %}
                   {% elif (not z1_ok) or (pir_cfg and not pir_ok and not z1_on) %}
                     {% if ns.uncertainty_deadline <= 0 %}
                       {% set ns.uncertainty_deadline = now_ts + unc_to %}
@@ -503,13 +560,14 @@ actions:
                       {% endif %}
                     {% elif hold_ok or entry_ok %}
                       {% set ns.vacancy_deadline = 0 %}
+                      {% set ns.entry_pir_ts = 0 %}
                       {% set ns.diag_debug = 'vacancy_cancelled' %}
                     {% endif %}
                   {% endif %}
 
                 {% elif ns.occ_state == 'VACANT' %}
                   {% if ns.vacancy_needs_pir %}
-                    {% if (z1_on or iz_on) and (pir_on or pir_rose) %}
+                    {% if (z1_on or iz_recent) and (pir_on or pir_rose) %}
                       {% set ns.occ_state = 'OCCUPIED' %}
                       {% set ns.vacancy_deadline = 0 %}
                       {% set ns.vacancy_needs_pir = false %}
@@ -544,6 +602,9 @@ actions:
               {% elif not ns.initialized %}
                 {% set ns.desired = '' %}
               {% elif ns.startup_until > now_ts and light_on and (pir_on or z1_on) and ns.occ_state != 'OCCUPIED' %}
+                {% set ns.desired = '' %}
+              {% elif sensors_incomplete and ns.occ_state != 'OCCUPIED'
+                  and ns.uncertainty_deadline > now_ts %}
                 {% set ns.desired = '' %}
               {% elif ns.occ_state == 'VACANT' %}
                 {% set ns.desired = 'off' %}
@@ -598,7 +659,7 @@ actions:
                 {% set izd = ns.last_pir_motion_ts + iz_to %}
                 {% set pw = ns.last_pir_motion_ts + pir_win %}
                 {% if pr > now_ts and pir_on and not z1_on %}{% set dl.items = dl.items + [pr] %}{% endif %}
-                {% if izd > now_ts and iz_on and not z1_on %}{% set dl.items = dl.items + [izd] %}{% endif %}
+                {% if izd > now_ts and iz_on %}{% set dl.items = dl.items + [izd] %}{% endif %}
                 {% if pw > now_ts %}{% set dl.items = dl.items + [pw] %}{% endif %}
               {% endif %}
               {% if ns.entry_pir_ts > 0 %}
@@ -654,7 +715,8 @@ actions:
                   'cover_raw': cover_raw,
                   'light_raw': light_raw,
                   'z1_changed': z1_changed,
-                  'pir_changed': pir_changed
+                  'pir_changed': pir_changed,
+                  'iz_changed': iz_changed
                 }
               }}
               {# END_EVAL #}
@@ -690,6 +752,7 @@ actions:
             prev_light: "{{ eval.light_raw }}"
             prev_z1_changed: "{{ eval.z1_changed }}"
             prev_pir_changed: "{{ eval.pir_changed }}"
+            prev_iz_changed: "{{ eval.iz_changed }}"
 
         - alias: "Vypnúť svetlo"
           if:
@@ -700,6 +763,35 @@ actions:
                   and desired_light == 'off'
                   and not is_state(target_light_id, 'off')
                   and states(target_light_id) in ['on', 'off']
+                  and states(zone1_sensor_id) == prev_z1
+                  and (
+                    not (pir_configured | bool)
+                    or states(pir_sensor_id) == prev_pir
+                  )
+                  and (
+                    not (interference_configured | bool)
+                    or states(interference_zone_sensor_id) == prev_iz
+                  )
+                  and (
+                    not (cover_configured | bool)
+                    or states(window_cover_id) == prev_cover
+                  )
+                  and (
+                    (
+                      action_reason == 'cover_open'
+                      and (
+                        occ_state == 'VACANT'
+                        or (
+                          (cover_configured | bool)
+                          and states(window_cover_id) in ['open', 'opening']
+                        )
+                      )
+                    )
+                    or (
+                      action_reason == 'vacant'
+                      and occ_state == 'VACANT'
+                    )
+                  )
                 }}
           then:
             - variables:
@@ -727,6 +819,10 @@ actions:
                   and (
                     not (pir_configured | bool)
                     or states(pir_sensor_id) == prev_pir
+                  )
+                  and (
+                    not (interference_configured | bool)
+                    or states(interference_zone_sensor_id) == prev_iz
                   )
                   and (
                     not (cover_configured | bool)
@@ -810,14 +906,30 @@ actions:
               )
               or (
                 (pir_configured | bool)
-                and as_timestamp(states[pir_sensor_id].last_changed, 0) != (prev_pir_changed | float(0))
+                and (
+                  as_timestamp(states[pir_sensor_id].last_changed, 0)
+                  if states[pir_sensor_id] is not none
+                  else 0
+                ) != (prev_pir_changed | float(0))
               )
               or (
-                as_timestamp(states[zone1_sensor_id].last_changed, 0) != (prev_z1_changed | float(0))
+                (
+                  as_timestamp(states[zone1_sensor_id].last_changed, 0)
+                  if states[zone1_sensor_id] is not none
+                  else 0
+                ) != (prev_z1_changed | float(0))
               )
               or (
                 (interference_configured | bool)
                 and states(interference_zone_sensor_id) != prev_iz
+              )
+              or (
+                (interference_configured | bool)
+                and (
+                  as_timestamp(states[interference_zone_sensor_id].last_changed, 0)
+                  if states[interference_zone_sensor_id] is not none
+                  else 0
+                ) != (prev_iz_changed | float(0))
               )
               or (
                 (cover_configured | bool)

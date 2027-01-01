@@ -35,6 +35,24 @@ def extract_eval_template(text: str | None = None) -> str:
     return extract_marked(text, "{# BEGIN_EVAL #}", "{# END_EVAL #}")
 
 
+def extract_wait_template(text: str | None = None) -> str:
+    text = text if text is not None else load_blueprint_text()
+    idx = text.index('alias: "Čakanie na zmenu stavu / deadline"')
+    chunk = text[idx:]
+    start = chunk.index("wait_template: >-")
+    rest = chunk[start + len("wait_template: >-") :]
+    lines_out = []
+    for line in rest.splitlines():
+        if lines_out and line.lstrip().startswith("timeout:"):
+            break
+        lines_out.append(line)
+    while lines_out and not lines_out[-1].strip():
+        lines_out.pop()
+    indents = [len(line) - len(line.lstrip(" ")) for line in lines_out if line.strip()]
+    mi = min(indents) if indents else 0
+    return "\n".join(line[mi:] if len(line) >= mi else line for line in lines_out)
+
+
 def extract_action_condition(text: str, alias: str) -> str:
     idx = text.index(f'alias: "{alias}"')
     chunk = text[idx:]
@@ -125,7 +143,9 @@ class StateMap:
     def __call__(self, entity_id: str) -> str:
         return self.sim.entities.get(entity_id, "unknown")
 
-    def __getitem__(self, entity_id: str) -> StateObj:
+    def __getitem__(self, entity_id: str):
+        if entity_id not in self.sim.entities:
+            return None
         return StateObj(
             self.sim.entities.get(entity_id, "unknown"),
             self.sim.changed.get(entity_id, 0.0),
@@ -152,7 +172,7 @@ class EntityDict(dict):
 class ControllerSim:
     """Carry runtime variables across eval cycles against the real Jinja template."""
 
-    def __init__(self, eval_tpl: str, on_cond: str, off_cond: str):
+    def __init__(self, eval_tpl: str, on_cond: str, off_cond: str, wait_tpl: str = ""):
         self.ts = datetime(2026, 6, 15, 12, 0, 0).timestamp()
         self.changed = {
             "binary_sensor.z1": self.ts,
@@ -211,6 +231,10 @@ class ControllerSim:
             off_src = "{{ " + off_src + " }}"
         self.on_cond = self.env.from_string(on_src)
         self.off_cond = self.env.from_string(off_src)
+        wait_src = wait_tpl.strip()
+        if wait_src and not wait_src.lstrip().startswith("{{"):
+            wait_src = "{{ " + wait_src + " }}"
+        self.wait_tpl = self.env.from_string(wait_src) if wait_src else None
         self.commands: list[str] = []
         self.rejected_commands: list[str] = []
 
@@ -240,6 +264,7 @@ class ControllerSim:
             "prev_light": "",
             "prev_pir_changed": 0,
             "prev_z1_changed": 0,
+            "prev_iz_changed": 0,
         }
 
     def set_state(self, entity_id: str, state: str) -> None:
@@ -285,21 +310,47 @@ class ControllerSim:
     def action_off_ok(self) -> bool:
         return self.off_cond.render(**self._action_ctx()).strip().lower() in ("true", "1", "yes")
 
+    def wait_triggered(self) -> bool:
+        if self.wait_tpl is None:
+            raise RuntimeError("wait_template was not loaded")
+        rendered = self.wait_tpl.render(**self._wait_ctx()).strip().lower()
+        return rendered in ("true", "1", "yes")
+
     def _action_ctx(self) -> dict:
         return {
             **self.cfg,
             **self.rt,
             "dispatch_light": self.rt.get("_dispatch", ""),
             "desired_light": self.rt.get("_desired", ""),
+            "action_reason": self.rt.get("_reason", ""),
             "now": lambda: Clock(self.ts),
             "states": StateMap(self),
             "is_state": self.is_state,
+            "as_timestamp": ha_as_timestamp,
+            "none": None,
+        }
+
+    def _wait_ctx(self) -> dict:
+        return {
+            **self.cfg,
+            **self.rt,
+            "states": StateMap(self),
+            "as_timestamp": ha_as_timestamp,
             "none": None,
         }
 
     def _apply(self, ev: dict, apply_dispatch: bool, ack_light: bool):
         for key, value in ev.items():
-            if key not in ("z1_raw", "iz_raw", "pir_raw", "cover_raw", "light_raw", "z1_changed", "pir_changed"):
+            if key not in (
+                "z1_raw",
+                "iz_raw",
+                "pir_raw",
+                "cover_raw",
+                "light_raw",
+                "z1_changed",
+                "pir_changed",
+                "iz_changed",
+            ):
                 self.rt[key] = value
         self.rt["prev_z1"] = ev["z1_raw"]
         self.rt["prev_iz"] = ev["iz_raw"]
@@ -308,6 +359,7 @@ class ControllerSim:
         self.rt["prev_light"] = ev["light_raw"]
         self.rt["prev_z1_changed"] = ev.get("z1_changed", 0)
         self.rt["prev_pir_changed"] = ev.get("pir_changed", 0)
+        self.rt["prev_iz_changed"] = ev.get("iz_changed", 0)
         self.rt["_desired"] = ev.get("desired", "")
         self.rt["_dispatch"] = ev.get("dispatch", "")
         self.rt["_reason"] = ev.get("reason", "")
@@ -331,6 +383,7 @@ def load_templates() -> dict:
         "eval": extract_eval_template(text),
         "on": extract_action_condition(text, "Zapnúť svetlo"),
         "off": extract_action_condition(text, "Vypnúť svetlo"),
+        "wait": extract_wait_template(text),
         "text": text,
     }
 
