@@ -1,19 +1,25 @@
-"""Offline regression tests for DEV Door & Lock Monitor V2.0.
+"""Regression tests for DEV Door & Lock Monitor V2.0.
 
-These tests load the real blueprint YAML and evaluate its trigger_variables,
-event trigger, conditions, templates and notification actions.
-Live Home Assistant runtime is not executed.
+These tests load the real blueprint YAML and evaluate its event trigger,
+conditions, templates and notification actions with the Home Assistant
+2026.12.0 template renderer. They do not start a full Home Assistant UI.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import subprocess
+import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
-from jinja2 import BaseLoader, StrictUndefined, Undefined
-from jinja2.nativetypes import NativeEnvironment
+from homeassistant import loader
+from homeassistant.bootstrap import async_from_config_dict
+from homeassistant.core import Event, HomeAssistant, State
+from homeassistant.helpers.template import Template
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
@@ -32,6 +38,9 @@ GATE_NAME = "Garážová brána"
 NOTIFY = "notify.mobile_app_phone"
 T0 = 1_767_225_600.0  # 2026-01-01 00:00:00 UTC
 
+_HA_LOCK = threading.Lock()
+_HA_HASS: HomeAssistant | None = None
+
 
 class Loader(yaml.SafeLoader):
     pass
@@ -48,48 +57,67 @@ def load_blueprint_data(path: Path = BLUEPRINT) -> dict:
     return yaml.load(load_blueprint_text(path), Loader=Loader)
 
 
-def ha_int(value, default=0):
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return int(default)
+def _start_hass() -> HomeAssistant:
+    ready = threading.Event()
+    holder: dict[str, HomeAssistant] = {}
+
+    def runner() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def boot() -> HomeAssistant:
+            config_dir = tempfile.mkdtemp(prefix="ha-dlm-tests-")
+            raw = HomeAssistant(config_dir)
+            loader.async_setup(raw)
+            hass = await async_from_config_dict(
+                {"homeassistant": {"name": "DLM tests", "time_zone": "UTC"}},
+                raw,
+            )
+            if hass is None:
+                raise RuntimeError("Home Assistant 2026.12.0 bootstrap failed")
+            return hass
+
+        holder["hass"] = loop.run_until_complete(boot())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=runner, name="ha-dlm-renderer", daemon=True)
+    thread.start()
+    if not ready.wait(timeout=60):
+        raise RuntimeError("Home Assistant 2026.12.0 renderer did not start")
+    return holder["hass"]
 
 
-def ha_float(value, default=0):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return float(default)
+def ha_hass() -> HomeAssistant:
+    global _HA_HASS
+    with _HA_LOCK:
+        if _HA_HASS is None:
+            logging.getLogger("homeassistant").setLevel(logging.WARNING)
+            _HA_HASS = _start_hass()
+        return _HA_HASS
 
 
-def ha_bool(value, default=False):
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return bool(default)
-    if isinstance(value, (int, float)):
-        return value != 0
-    text = str(value).strip().lower()
-    if text in ("true", "1", "yes", "on"):
-        return True
-    if text in ("false", "0", "no", "off", ""):
-        return False
-    return bool(default)
+def ha_render(template: str, variables: dict, parse_result: bool = True):
+    hass = ha_hass()
+    compiled = Template(str(template), hass)
+
+    async def _render():
+        return compiled.async_render(variables, parse_result=parse_result)
+
+    return asyncio.run_coroutine_threadsafe(_render(), hass.loop).result(timeout=15)
 
 
-def ha_default(value, default="", boolean=False):
-    if isinstance(value, Undefined) or value is None:
-        return default
-    if boolean:
-        return default if value in (False, None, "", []) else value
-    return default if value in (None, "") else value
+def as_datetime(value) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(float(value), tz=timezone.utc)
 
 
 class StateObj:
-    def __init__(self, entity_id: str, state: str, last_changed: float, attributes: dict | None = None):
+    def __init__(self, entity_id: str, state: str, last_changed, attributes: dict | None = None):
         self.entity_id = entity_id
         self.state = state
-        self.last_changed = last_changed
+        self.last_changed = as_datetime(last_changed)
         self.attributes = attributes or {}
 
     def __str__(self) -> str:
@@ -97,13 +125,13 @@ class StateObj:
 
 
 class EventTrigger:
-    def __init__(self, entity_id: str | None, old_state: StateObj | None, new_state: StateObj | None):
+    def __init__(self, entity_id: str | None, old_state, new_state, event=None):
         self.id = "state_changed"
         self.platform = "event"
         self.entity_id = entity_id
         self.from_state = old_state
         self.to_state = new_state
-        self.event = SimpleNamespace(
+        self.event = event or SimpleNamespace(
             event_type="state_changed",
             data={
                 "entity_id": entity_id,
@@ -123,17 +151,6 @@ def pair(name=NAME, door=DOOR, lock=LOCK):
 class MonitorSim:
     def __init__(self, **cfg):
         self.data = load_blueprint_data()
-        self.env = NativeEnvironment(loader=BaseLoader(), undefined=StrictUndefined)
-        self.env.filters["int"] = ha_int
-        self.env.filters["float"] = ha_float
-        self.env.filters["bool"] = ha_bool
-        self.env.filters["default"] = ha_default
-        self.env.filters["string"] = lambda value: "" if value is None else str(value)
-        self.env.filters["trim"] = lambda value: "" if value is None else str(value).strip()
-        self.env.filters["unique"] = lambda values: list(dict.fromkeys(values))
-        self.env.tests["mapping"] = lambda value: isinstance(value, dict)
-        self.env.tests["iterable"] = lambda value: isinstance(value, (list, tuple, set))
-        self.env.tests["string"] = lambda value: isinstance(value, str)
         self.cfg = {
             "door_config": [pair()],
             "notify_services": [NOTIFY],
@@ -151,8 +168,6 @@ class MonitorSim:
         self.stopped: str | None = None
         self.delayed: float | None = None
         self.vars: dict = {}
-        self.trigger_vars: dict = {}
-        self.trigger_vars = self._render_trigger_variables()
         for item in self.cfg["door_config"] or []:
             if not isinstance(item, dict):
                 continue
@@ -165,8 +180,6 @@ class MonitorSim:
 
     def _base_context(self, extra: dict | None = None) -> dict:
         context = {
-            **self.cfg,
-            **self.trigger_vars,
             "door_config": self.cfg["door_config"],
             "notify_services": self.cfg["notify_services"],
             "group_seconds": self.cfg["group_seconds"],
@@ -175,23 +188,12 @@ class MonitorSim:
             "unavailable_seconds": self.cfg["unavailable_seconds"],
             "states": self._states_map(),
             "now": self.now,
-            "as_timestamp": self.as_timestamp,
         }
         if extra:
             context.update(extra)
         return context
 
-    def _render_trigger_variables(self) -> dict:
-        rendered = {}
-        raw = self.data.get("trigger_variables") or {}
-        for key, value in raw.items():
-            if value == "door_config":
-                rendered[key] = self.cfg["door_config"]
-            else:
-                rendered[key] = self.render(value, {**self.cfg, **rendered, "door_config": self.cfg["door_config"]})
-        return rendered
-
-    def set_state(self, entity_id: str, state: str, last_changed: float | None = None, attributes: dict | None = None):
+    def set_state(self, entity_id: str, state: str, last_changed=None, attributes: dict | None = None):
         previous = self.entities.get(entity_id)
         changed = self.now_ts if last_changed is None else last_changed
         if previous is not None and previous.state == state and last_changed is None:
@@ -212,40 +214,19 @@ class MonitorSim:
 
         return States()
 
-    def as_timestamp(self, value, default=0):
-        if value is None:
-            return default
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, datetime):
-            return value.timestamp()
-        if hasattr(value, "timestamp") and callable(value.timestamp):
-            return float(value.timestamp())
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return default
-
     def now(self):
         return datetime.fromtimestamp(self.now_ts, tz=timezone.utc)
 
-    def render(self, template, extra: dict | None = None):
+    def render(self, template, extra: dict | None = None, parse_result: bool = True):
         if not isinstance(template, str):
             return template
-        rendered = self.env.from_string(str(template)).render(**self._base_context(extra))
-        if not isinstance(rendered, str):
-            return rendered
-        text = rendered.strip()
-        if text in ("True", "False"):
-            return text == "True"
-        if text in ("None", "none", ""):
-            return None if text != "" else ""
-        if text.startswith("[") or text.startswith("{"):
-            try:
-                return yaml.safe_load(text)
-            except yaml.YAMLError:
-                return text
-        return text
+        if "{{" not in template and "{%" not in template:
+            return template
+        return ha_render(template, self._base_context(extra), parse_result=parse_result)
+
+    def render_condition(self, template, extra: dict | None = None) -> bool:
+        rendered = self.render(template, extra, parse_result=False)
+        return str(rendered).strip().lower() == "true"
 
     def event_trigger(self, entity_id: str, from_state: str | None, to_state: str, from_changed: float, to_changed: float):
         old = None if from_state is None else StateObj(entity_id, from_state, from_changed)
@@ -253,11 +234,13 @@ class MonitorSim:
         return EventTrigger(entity_id, old, new)
 
     def conditions_pass(self, trigger) -> bool:
+        context = self._base_context({"trigger": trigger} if trigger is not None else {})
+        assert "watched_entities" not in context
         for condition in self.data.get("conditions") or []:
             template = condition.get("value_template")
             if template is None:
                 continue
-            if not self.render(template, {"trigger": trigger}):
+            if not self.render_condition(template, context):
                 return False
         return True
 
@@ -285,7 +268,7 @@ class MonitorSim:
         if at is not None:
             self.now_ts = at
         previous = self.entities.get(entity_id)
-        from_changed = previous.last_changed if previous is not None else self.now_ts
+        from_changed = previous.last_changed.timestamp() if previous is not None else self.now_ts
         if old_state and from_state is not None:
             self.entities[entity_id] = StateObj(
                 entity_id,
@@ -313,15 +296,18 @@ class MonitorSim:
         return self.execute(trigger)
 
     def execute(self, trigger, during_delay=None) -> dict:
-        run_vars = {"trigger": trigger, **self.trigger_vars}
+        run_vars = {"trigger": trigger} if trigger is not None else {}
         stopped = None
         delayed = None
-        start_sent = len(self.sent)
         run_sent: list[dict] = []
-        ctx = {"trigger": trigger, "run_vars": run_vars}
+        ctx = dict(run_vars)
+
+        def add_wait(seconds: float) -> None:
+            nonlocal delayed
+            delayed = seconds if delayed is None else delayed + seconds
 
         def run_steps(steps):
-            nonlocal stopped, delayed
+            nonlocal stopped
             for step in steps or []:
                 if stopped:
                     return
@@ -332,17 +318,35 @@ class MonitorSim:
                     continue
                 if "if" in step:
                     condition = step["if"][0]["value_template"]
-                    if self.render(condition, ctx):
+                    if self.render_condition(condition, ctx):
                         run_steps(step.get("then") or [])
                     elif step.get("else"):
                         run_steps(step.get("else") or [])
                     continue
                 if "delay" in step:
                     seconds = float(self.render(step["delay"]["seconds"], ctx))
-                    delayed = seconds if delayed is None else delayed + seconds
+                    add_wait(seconds)
                     self.now_ts += seconds
                     if during_delay:
                         during_delay(self)
+                    continue
+                if "wait_template" in step:
+                    timeout_raw = step.get("timeout", 0)
+                    timeout = float(self.render(timeout_raw, ctx) if isinstance(timeout_raw, str) else (timeout_raw or 0))
+                    start = self.now_ts
+                    completed = self.render_condition(step["wait_template"], ctx)
+                    if not completed:
+                        if during_delay:
+                            during_delay(self)
+                        completed = self.render_condition(step["wait_template"], ctx)
+                        if not completed:
+                            self.now_ts = start + timeout
+                    add_wait(self.now_ts - start)
+                    run_vars["wait"] = {
+                        "completed": completed,
+                        "remaining": max(0.0, timeout - (self.now_ts - start)),
+                    }
+                    ctx["wait"] = run_vars["wait"]
                     continue
                 if "stop" in step:
                     stopped = step["stop"]
@@ -369,7 +373,6 @@ class MonitorSim:
                         self.sent.append(payload)
                         run_sent.append(payload)
 
-        # Blueprint-level variables are rendered before actions, without trigger-run locals.
         input_values = {
             "door_config": self.cfg["door_config"],
             "notification_services": self.cfg["notify_services"],
@@ -381,16 +384,13 @@ class MonitorSim:
         for key, value in (self.data.get("variables") or {}).items():
             run_vars[key] = input_values.get(value, value)
             ctx[key] = run_vars[key]
-        if self.conditions_pass(trigger) or trigger is None or getattr(trigger, "event", None) is None:
-            if trigger is None or getattr(trigger, "event", None) is None:
-                if not self.conditions_pass(trigger):
-                    stopped = "condition"
-                else:
-                    run_steps(self.data["actions"])
+        if trigger is None or getattr(trigger, "event", None) is None or not self.conditions_pass(trigger):
+            if not self.conditions_pass(trigger):
+                stopped = "condition"
             else:
                 run_steps(self.data["actions"])
         else:
-            stopped = "condition"
+            run_steps(self.data["actions"])
         self.vars = dict(run_vars)
         self.stopped = stopped
         self.delayed = delayed
@@ -433,6 +433,13 @@ def test_blueprint_structure_and_optional_lock():
     assert data["blueprint"]["input"]["unavailable_seconds"]["default"] == 120
     assert data["blueprint"]["input"]["notify_unavailable"]["default"] is False
     assert data["triggers"] == [{"trigger": "event", "event_type": "state_changed", "id": "state_changed"}]
+    assert "trigger_variables" not in data
+    assert "watched_entities" not in text
+    assert "from_state_obj" not in text
+    assert "to_state_obj" not in text
+    assert "event_data:" not in text
+    assert "wait_template:" in text
+    assert "door_config" in data["conditions"][0]["value_template"]
     assert "door.opened" not in text
     assert "lock.locked" not in text
     assert "time_pattern" not in text
@@ -442,8 +449,10 @@ def test_blueprint_structure_and_optional_lock():
     notify = data["actions"][-1]["repeat"]["sequence"][0]
     assert notify["continue_on_error"] is True
     sim = MonitorSim()
-    assert DOOR in sim.trigger_vars["watched_entities"]
-    assert LOCK in sim.trigger_vars["watched_entities"]
+    trigger = sim.event_trigger(DOOR, "off", "on", T0 - 10, T0)
+    context = sim._base_context({"trigger": trigger})
+    assert "watched_entities" not in context
+    assert sim.conditions_pass(trigger)
 
 
 def test_standalone_gate_open_and_close():
@@ -560,7 +569,7 @@ def test_passage_window_suppresses_ordinary_door_events():
     assert messages(closed) == []
     assert messages(opened) == []
     assert messages(closed_again) == []
-    assert sim.entities[LOCK].last_changed == T0
+    assert sim.entities[LOCK].last_changed.timestamp() == T0
 
 
 def test_passage_window_does_not_extend_and_expires_without_notification():
@@ -656,6 +665,7 @@ def test_short_unavailability_is_ignored():
 
     unavailable = sim.fire(DOOR, "off", "unavailable", at=T0, during_delay=recover)
     assert messages(unavailable) == []
+    assert only(unavailable)["delayed"] < 120
     restored = sim.fire(DOOR, "unavailable", "off", at=T0 + 30)
     assert messages(restored) == []
 
@@ -727,7 +737,6 @@ def test_notification_services_are_normalized_and_one_failure_does_not_stop_othe
 
 def test_empty_optional_lock_triggers_are_valid_and_inert():
     sim = MonitorSim(door_config=[pair(lock=None)])
-    assert LOCK not in sim.trigger_vars["watched_entities"]
     assert sim.fire(LOCK, "locked", "unlocked", at=T0) == []
     opened = sim.fire(DOOR, "off", "on", at=T0)
     assert messages(opened) == ["Záhradná brána: otvorené."]
@@ -871,7 +880,8 @@ def test_b05_concurrent_unlock_and_open_are_deterministic():
     assert opened["sent"] == []
     text = load_blueprint_text()
     assert "+ 0.01" not in text
-    assert "trigger.to_state.last_changed" in text or "to_state_obj.last_changed" in text
+    assert "trigger.event.data.new_state.last_changed" in text
+    assert "to_state_obj" not in text
 
 
 def test_b06_mismatch_after_lock_restore_is_not_suppressed():
@@ -1040,7 +1050,9 @@ def test_repeated_short_availability_drops_do_not_notify():
         def recover(current: MonitorSim, stamp=T0 + offset + 15):
             current.set_state(DOOR, "off", stamp)
 
-        assert messages(sim.fire(DOOR, "off", "unavailable", at=T0 + offset, during_delay=recover)) == []
+        unavailable = sim.fire(DOOR, "off", "unavailable", at=T0 + offset, during_delay=recover)
+        assert messages(unavailable) == []
+        assert only(unavailable)["delayed"] < 120
         assert messages(sim.fire(DOOR, "unavailable", "off", at=T0 + offset + 15)) == []
 
 
@@ -1103,3 +1115,99 @@ def test_grouping_and_passage_can_both_be_disabled_for_multiple_doors():
     assert messages(unlocked) == ["Záhradná brána: zatvorené, ale odomknuté."]
     assert messages(opened) == ["Záhradná brána: otvorené a odomknuté."]
     assert messages(other) == ["Vchodové dvere: zatvorené, ale odomknuté."]
+
+
+def test_global_condition_does_not_need_injected_trigger_variables():
+    sim = MonitorSim()
+    trigger = sim.event_trigger(DOOR, "off", "on", T0 - 10, T0)
+    context = sim._base_context({"trigger": trigger})
+    assert "watched_entities" not in context
+    assert "trigger_variables" not in load_blueprint_data()
+    assert sim.conditions_pass(trigger)
+    foreign = sim.event_trigger("binary_sensor.other", "off", "on", T0 - 10, T0)
+    assert sim.conditions_pass(foreign) is False
+
+
+def test_ha_renderer_does_not_round_trip_state_objects():
+    old = State(DOOR, "off")
+    new = State(DOOR, "on")
+    trigger = EventTrigger(DOOR, old, new)
+    rendered = ha_render("{{ trigger.event.data.old_state }}", {"trigger": trigger})
+    assert isinstance(rendered, str)
+    assert not isinstance(rendered, State)
+    entity = ha_render("{{ trigger.event.data.entity_id | string }}", {"trigger": trigger})
+    previous = ha_render("{{ trigger.event.data.old_state.state | string }}", {"trigger": trigger})
+    current = ha_render("{{ trigger.event.data.new_state.state | string }}", {"trigger": trigger})
+    changed = ha_render("{{ as_timestamp(trigger.event.data.new_state.last_changed, 0) }}", {"trigger": trigger})
+    assert entity == DOOR
+    assert previous == "off"
+    assert current == "on"
+    assert isinstance(changed, (int, float))
+    assert changed > 0
+
+
+def test_ha_core_state_changed_payload_with_real_state_objects():
+    hass = ha_hass()
+    captured: dict = {}
+
+    async def _capture():
+        future = hass.loop.create_future()
+
+        def _listener(event: Event) -> None:
+            if (
+                event.data.get("entity_id") == DOOR
+                and event.data.get("old_state") is not None
+                and not future.done()
+            ):
+                future.set_result(event)
+
+        unsub = hass.bus.async_listen("state_changed", _listener)
+        try:
+            hass.states.async_set(DOOR, "off")
+            await hass.async_block_till_done()
+            hass.states.async_set(DOOR, "on")
+            captured["event"] = await asyncio.wait_for(future, timeout=5)
+        finally:
+            unsub()
+
+    asyncio.run_coroutine_threadsafe(_capture(), hass.loop).result(timeout=15)
+    event = captured["event"]
+    assert isinstance(event.data["old_state"], State)
+    assert isinstance(event.data["new_state"], State)
+    assert event.data["old_state"].state == "off"
+    assert event.data["new_state"].state == "on"
+
+    sim = MonitorSim(door_config=[pair(lock=None)], group_seconds=0, passage_minutes=0)
+    sim.set_state(DOOR, "on", event.data["new_state"].last_changed.timestamp())
+    trigger = EventTrigger(DOOR, event.data["old_state"], event.data["new_state"], event=event)
+    context = sim._base_context({"trigger": trigger})
+    assert "watched_entities" not in context
+    assert sim.conditions_pass(trigger)
+    result = sim.execute(trigger)
+    assert result["vars"]["trigger_entity"] == DOOR
+    assert result["vars"]["from_state"] == "off"
+    assert result["vars"]["to_state"] == "on"
+    assert isinstance(result["vars"]["trigger_entity"], str)
+    assert isinstance(result["vars"]["from_state"], str)
+    assert isinstance(result["vars"]["to_state"], str)
+    assert isinstance(result["vars"]["trigger_ts"], (int, float))
+    assert isinstance(result["vars"]["from_changed"], (int, float))
+    assert "from_state_obj" not in result["vars"]
+    assert "to_state_obj" not in result["vars"]
+    assert "event_data" not in result["vars"]
+    assert result["sent"][0]["message"] == "Záhradná brána: otvorené."
+
+
+def test_repeated_confirmed_outage_after_short_drop_still_notifies():
+    sim = MonitorSim()
+
+    def recover(current: MonitorSim):
+        current.set_state(DOOR, "off", T0 + 20)
+
+    short = sim.fire(DOOR, "off", "unavailable", at=T0, during_delay=recover)
+    assert messages(short) == []
+    assert only(short)["delayed"] < 120
+    assert messages(sim.fire(DOOR, "unavailable", "off", at=T0 + 20)) == []
+    confirmed = sim.fire(DOOR, "off", "unavailable", at=T0 + 40)
+    assert only(confirmed)["delayed"] == 120
+    assert messages(confirmed) == ["Záhradná brána: senzor dverí je nedostupný."]
