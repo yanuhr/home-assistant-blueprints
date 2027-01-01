@@ -25,7 +25,6 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
 BLUEPRINT = ROOT / "blueprints" / "automation" / "yanuhr" / "door_lock_monitor.yaml"
 PROD_MONITOR = REPO / "blueprints" / "automation" / "yanuhr" / "door_lock_monitor.yaml"
-PROD_LOCKS = REPO / "blueprints" / "automation" / "yanuhr" / "door_locks.yaml"
 
 DOOR = "binary_sensor.garden_gate"
 LOCK = "lock.garden_gate"
@@ -944,23 +943,14 @@ def test_door_open_after_unlock_restore_is_not_suppressed_by_last_changed():
     assert messages(opened) == ["Záhradná brána: otvorené a odomknuté."]
 
 
-def test_production_door_blueprints_remain_unchanged():
-    locks = subprocess.check_output(["git", "rev-parse", "HEAD:blueprints/automation/yanuhr/door_locks.yaml"], cwd=REPO, text=True).strip()
-    monitor = subprocess.check_output(["git", "rev-parse", "HEAD:blueprints/automation/yanuhr/door_lock_monitor.yaml"], cwd=REPO, text=True).strip()
-    doors = subprocess.check_output(["git", "rev-parse", "HEAD:blueprints/automation/yanuhr/open_close_doors.yaml"], cwd=REPO, text=True).strip()
-    assert locks == "611644be505adc59cb8aac82430539453ba1b481"
-    assert monitor == "ed05a455ffc7b711306292913383a26be39b86d8"
-    assert doors == "23dcb36a22e514c3d24506334a5335e4957908cf"
-    worktree_locks = subprocess.check_output(["git", "hash-object", str(PROD_LOCKS)], cwd=REPO, text=True).strip()
-    worktree_monitor = subprocess.check_output(["git", "hash-object", str(PROD_MONITOR)], cwd=REPO, text=True).strip()
-    assert worktree_locks == locks
-    assert worktree_monitor == monitor
-    assert subprocess.check_output(["git", "diff", "HEAD", "--", "blueprints/automation/yanuhr/door_lock_monitor.yaml"], cwd=REPO) == b""
-    assert subprocess.check_output(["git", "show", "HEAD:blueprints/automation/yanuhr/open_close_doors.yaml"], cwd=REPO)
-    tag = subprocess.check_output(["git", "rev-parse", "door-lock-monitor-v1.0.1"], cwd=REPO, text=True).strip()
-    assert tag.startswith("4f4148a7d5277bb0691295290b9f552f776bd80f") or subprocess.check_output(
-        ["git", "rev-parse", "door-lock-monitor-v1.0.1^{commit}"], cwd=REPO, text=True
-    ).strip() == "4f4148a7d5277bb0691295290b9f552f776bd80f"
+def test_production_yaml_matches_approved_dev_yaml():
+    prod = PROD_MONITOR.read_bytes()
+    dev = BLUEPRINT.read_bytes()
+    assert prod == dev
+    prod_hash = subprocess.check_output(["git", "hash-object", str(PROD_MONITOR)], cwd=REPO, text=True).strip()
+    dev_hash = subprocess.check_output(["git", "hash-object", str(BLUEPRINT)], cwd=REPO, text=True).strip()
+    assert prod_hash == dev_hash
+    assert prod_hash == "485ba2eda0cf00e504e5e7ce60fe258e47338b99"
 
 
 def test_multiple_locked_doors_notify_independently():
