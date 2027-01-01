@@ -94,14 +94,19 @@ class HumiditySim:
         self.last_desired = "none"
         self.last_trigger = self._trigger("ha_start")
 
-    def _trigger(self, trigger_id: str, from_state: str | None = None, to_state: str | None = None) -> dict:
-        trigger = {"id": trigger_id, "platform": "state"}
-        if from_state is not None:
-            trigger["from_state"] = StateObj(SENSOR, from_state)
-        else:
-            trigger["from_state"] = None
+    def _trigger(
+        self,
+        trigger_id: str | None,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        entity_id: str = SENSOR,
+    ) -> dict:
+        trigger: dict = {"platform": "state"}
+        if trigger_id is not None:
+            trigger["id"] = trigger_id
+        trigger["from_state"] = None if from_state is None else StateObj(entity_id, from_state)
         if to_state is not None:
-            trigger["to_state"] = StateObj(SENSOR, to_state)
+            trigger["to_state"] = StateObj(entity_id, to_state)
         return trigger
 
     def states(self, entity_id: str) -> str:
@@ -121,8 +126,24 @@ class HumiditySim:
             ctx.update(extra)
         return ctx
 
-    def evaluate(self, trigger_id: str, from_state: str | None = None) -> str:
-        self.last_trigger = self._trigger(trigger_id, from_state, self.entities[SENSOR])
+    def evaluate(
+        self,
+        trigger_id: str | None,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        entity_id: str = SENSOR,
+        include_trigger: bool = True,
+    ) -> str:
+        if not include_trigger:
+            ctx = self._ctx()
+            ctx.pop("trigger", None)
+            rendered = self.desired_tpl.render(**ctx).strip()
+            self.last_desired = rendered
+            self.last_trigger = {}
+            return rendered
+        if to_state is None and entity_id == SENSOR:
+            to_state = self.entities.get(SENSOR)
+        self.last_trigger = self._trigger(trigger_id, from_state, to_state, entity_id)
         rendered = self.desired_tpl.render(**self._ctx()).strip()
         self.last_desired = rendered
         return rendered
@@ -152,14 +173,23 @@ class HumiditySim:
             self.entities[SWITCH] = "on" if action == "turn_on" else "off"
         return action
 
-    def run(self, trigger_id: str, from_state: str | None = None) -> str | None:
-        self.evaluate(trigger_id, from_state)
+    def run(
+        self,
+        trigger_id: str | None,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        entity_id: str = SENSOR,
+    ) -> str | None:
+        self.evaluate(trigger_id, from_state, to_state, entity_id)
         return self.commit()
 
     def humidity_changed(self, value: str) -> str | None:
         previous = self.entities[SENSOR]
         self.entities[SENSOR] = value
-        return self.run("humidity_changed", previous)
+        return self.run("humidity_changed", previous, value)
+
+    def process_humidity_event(self, from_state: str | None, to_state: str) -> str | None:
+        return self.run("humidity_changed", from_state, to_state)
 
     def restart(self) -> str | None:
         return self.run("ha_start")
@@ -167,9 +197,13 @@ class HumiditySim:
     def reload(self) -> str | None:
         return self.run("automation_reloaded")
 
-    def restore_switch(self, value: str = "off") -> str | None:
+    def restore_switch(self, value: str = "off", from_state: str | None = "unavailable") -> str | None:
         self.entities[SWITCH] = value
-        return self.run("dehumidifier_available")
+        return self.run("dehumidifier_available", from_state, value, SWITCH)
+
+    def manual_run(self) -> str | None:
+        self.evaluate(None, include_trigger=False)
+        return self.commit()
 
 
 def test_blueprint_inputs_defaults_and_architecture():
@@ -329,7 +363,7 @@ def test_delayed_entity_init_then_availability_restore():
     sim.entities[SWITCH] = "unavailable"
     assert sim.restart() is None
     sim.entities[SENSOR] = "65"
-    assert sim.run("humidity_changed", "unavailable") is None
+    assert sim.run("humidity_changed", "unavailable", "65") is None
     assert sim.commands == []
     assert sim.entities[SWITCH] == "unavailable"
     assert sim.restore_switch("off") == "turn_on"
@@ -348,7 +382,7 @@ def test_unavailable_entities_do_not_act():
     sim = HumiditySim()
     sim.entities[SENSOR] = "70"
     sim.entities[SWITCH] = "unavailable"
-    assert sim.run("humidity_changed", "40") is None
+    assert sim.run("humidity_changed", "40", "70") is None
     sim.entities[SENSOR] = "unavailable"
     sim.entities[SWITCH] = "off"
     assert sim.humidity_changed("unavailable") is None
@@ -398,7 +432,7 @@ def test_state_change_between_condition_and_command_blocks_action():
     sim.entities[SENSOR] = "45"
     previous = sim.entities[SENSOR]
     sim.entities[SENSOR] = "55"
-    assert sim.evaluate("humidity_changed", previous) == "turn_on"
+    assert sim.evaluate("humidity_changed", previous, "55") == "turn_on"
     sim.entities[SENSOR] = "30"
     assert sim.commit() is None
     assert sim.commands == []
@@ -408,7 +442,7 @@ def test_state_change_between_condition_and_command_blocks_action():
     sim.entities[SWITCH] = "on"
     previous = sim.entities[SENSOR]
     sim.entities[SENSOR] = "20"
-    assert sim.evaluate("humidity_changed", previous) == "turn_off"
+    assert sim.evaluate("humidity_changed", previous, "20") == "turn_off"
     sim.entities[SWITCH] = "off"
     assert sim.commit() is None
     assert sim.commands == []
@@ -443,3 +477,107 @@ def test_delayed_or_failed_device_response_does_not_retry_unbounded():
     assert failed.humidity_changed("49") is None
     assert failed.humidity_changed("51") == "turn_on"
     assert failed.commands == ["turn_on", "turn_on"]
+
+
+def test_b06_delayed_event_uses_same_event_pair_not_current_humidity():
+    stale_rise = HumiditySim()
+    stale_rise.entities[SENSOR] = "60"
+    stale_rise.entities[SWITCH] = "off"
+    assert stale_rise.process_humidity_event("45", "46") is None
+    assert stale_rise.commands == []
+    assert stale_rise.entities[SWITCH] == "off"
+
+    stale_drop = HumiditySim()
+    stale_drop.entities[SENSOR] = "30"
+    stale_drop.entities[SWITCH] = "on"
+    assert stale_drop.process_humidity_event("55", "54") is None
+    assert stale_drop.commands == []
+    assert stale_drop.entities[SWITCH] == "on"
+
+
+def test_b06_stale_queued_crossing_requires_current_humidity_confirmation():
+    stale_on = HumiditySim()
+    stale_on.entities[SENSOR] = "45"
+    stale_on.entities[SWITCH] = "off"
+    assert stale_on.process_humidity_event("49", "51") is None
+    assert stale_on.commands == []
+
+    stale_off = HumiditySim()
+    stale_off.entities[SENSOR] = "45"
+    stale_off.entities[SWITCH] = "on"
+    assert stale_off.process_humidity_event("41", "39") is None
+    assert stale_off.commands == []
+
+    live_on = HumiditySim()
+    live_on.entities[SENSOR] = "60"
+    live_on.entities[SWITCH] = "off"
+    assert live_on.process_humidity_event("49", "51") == "turn_on"
+    assert live_on.commands == ["turn_on"]
+
+
+def test_b06_invalid_to_valid_recovery_still_evaluates_current_state():
+    sim = HumiditySim()
+    sim.entities[SENSOR] = "62"
+    sim.entities[SWITCH] = "off"
+    assert sim.process_humidity_event("unavailable", "62") == "turn_on"
+    assert sim.commands == ["turn_on"]
+
+    delayed = HumiditySim()
+    delayed.entities[SENSOR] = "45"
+    delayed.entities[SWITCH] = "off"
+    assert delayed.process_humidity_event("unavailable", "62") is None
+    assert delayed.commands == []
+
+
+def test_b07_missing_trigger_evaluates_current_state():
+    high = HumiditySim()
+    high.entities[SENSOR] = "62"
+    high.entities[SWITCH] = "off"
+    assert high.manual_run() == "turn_on"
+    assert high.commands == ["turn_on"]
+
+    low = HumiditySim()
+    low.entities[SENSOR] = "28"
+    low.entities[SWITCH] = "on"
+    assert low.manual_run() == "turn_off"
+
+    missing_id = HumiditySim()
+    missing_id.entities[SENSOR] = "62"
+    missing_id.entities[SWITCH] = "off"
+    assert missing_id.evaluate("", None, None) == "turn_on"
+
+    empty_id = HumiditySim()
+    empty_id.entities[SENSOR] = "45"
+    empty_id.entities[SWITCH] = "off"
+    assert empty_id.evaluate(None, None, None) == "none"
+
+
+def test_b08_first_switch_registration_and_manual_toggle():
+    data = load_blueprint_data()
+    switch_trigger = next(item for item in data["triggers"] if item["id"] == "dehumidifier_available")
+    assert switch_trigger["trigger"] == "state"
+    assert switch_trigger["to"] == ["on", "off"]
+    assert "from" not in switch_trigger
+
+    created = HumiditySim()
+    created.entities[SENSOR] = "65"
+    created.entities[SWITCH] = "off"
+    assert created.restore_switch("off", None) == "turn_on"
+    assert created.commands == ["turn_on"]
+
+    created_on = HumiditySim()
+    created_on.entities[SENSOR] = "28"
+    created_on.entities[SWITCH] = "on"
+    assert created_on.restore_switch("on", None) == "turn_off"
+
+    manual = HumiditySim()
+    manual.entities[SENSOR] = "65"
+    manual.entities[SWITCH] = "off"
+    assert manual.restore_switch("off", "on") is None
+    assert manual.commands == []
+
+    manual_on = HumiditySim()
+    manual_on.entities[SENSOR] = "28"
+    manual_on.entities[SWITCH] = "on"
+    assert manual_on.restore_switch("on", "off") is None
+    assert manual_on.commands == []

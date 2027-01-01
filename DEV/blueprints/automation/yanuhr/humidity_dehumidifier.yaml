@@ -16,12 +16,13 @@ blueprint:
     - Tesne pred príkazom sa znova overí aktuálna vlhkosť aj stav switchu
 
     **Inicializácia**
-    Po štarte Home Assistant, reloade automatizácií alebo po obnovení
-    dostupnosti senzora/switchu sa stav vyhodnotí znova (event-driven,
-    bez periodického pollingu).
+    Po štarte Home Assistant, reloade automatizácií, manuálnom spustení
+    alebo po obnovení či prvej registrácii senzora/switchu sa stav vyhodnotí
+    znova (event-driven, bez periodického pollingu).
 
     **Manuálne ovládanie**
     Počas behu sa ručný zásah rešpektuje až do ďalšieho prekročenia prahu.
+    Bežné manuálne prepnutie existujúceho switchu automatickú korekciu nespustí.
     Po reštarte, reloade alebo obnovení dostupnosti má prednosť aktuálna vlhkosť.
 
     **Bezpečnosť**
@@ -31,7 +32,6 @@ blueprint:
     neinterpretuje ako 0 %.
   domain: automation
   homeassistant:
-    # Moderná syntax triggers:/actions: a trigger: namiesto platform:
     min_version: 2024.10.0
   input:
     humidity_sensor:
@@ -84,61 +84,40 @@ blueprint:
           unit_of_measurement: "%"
           mode: slider
 
-# -----------------------------------------------------------------------------
-# Premenné z !input pre použitie v Jinja2 šablónach
-# -----------------------------------------------------------------------------
 variables:
   humidity_sensor: !input humidity_sensor
   dehumidifier_switch: !input dehumidifier_switch
   humidity_high: !input humidity_high
   humidity_low: !input humidity_low
 
-# -----------------------------------------------------------------------------
-# Triggery – event-driven
-# Jeden state trigger na zmenu hodnoty vlhkosti (vrátane obnovenia dostupnosti).
 # `to:` bez hodnoty ignoruje zmeny samotných atribútov senzora.
-# -----------------------------------------------------------------------------
+# Switch trigger bez `from` zachytí aj prvú registráciu entity (from_state = none).
 triggers:
   - trigger: state
     entity_id: !input humidity_sensor
     to:
     id: humidity_changed
 
-  # Po reštarte HA – okamžité vyhodnotenie, ak sú entity už dostupné
   - trigger: homeassistant
     event: start
     id: ha_start
 
-  # Po reload-e automatizácií / blueprintov
   - trigger: event
     event_type: automation_reloaded
     id: automation_reloaded
 
-  # Switch sa vrátil do platného stavu on/off → opätovné vyhodnotenie
   - trigger: state
     entity_id: !input dehumidifier_switch
-    from:
-      - unavailable
-      - unknown
     to:
       - "on"
       - "off"
     id: dehumidifier_available
 
-# -----------------------------------------------------------------------------
-# Globálne podmienky – neplatná konfigurácia prahov = žiadna akcia
-# -----------------------------------------------------------------------------
 conditions:
   - condition: template
     value_template: "{{ (humidity_low | float(0)) < (humidity_high | float(0)) }}"
 
-# -----------------------------------------------------------------------------
-# Akcie – požadovaná akcia z aktuálnych stavov, pred príkazom znova overenie
-# -----------------------------------------------------------------------------
 actions:
-  # Výpočet požadovanej akcie z aktuálnych stavov (nie z histórie triggeru).
-  # Pri zmene vlhkosti sa príkaz vydá len po prekročení prahu alebo po obnove
-  # platnej hodnoty, aby ostalo zachované manuálne ovládanie počas behu.
   - variables:
       desired_action: >-
         {% set raw = states(humidity_sensor) | string | trim
@@ -146,40 +125,79 @@ actions:
         {% set sw = states(dehumidifier_switch) %}
         {% set high = humidity_high | float(50) %}
         {% set low = humidity_low | float(40) %}
-        {% set tid = trigger.id | default('') %}
-        {% set prev_raw = '' %}
-        {% if tid == 'humidity_changed'
-              and trigger.from_state is defined
-              and trigger.from_state is not none %}
-          {% set prev_raw = trigger.from_state.state | string | trim
+        {% set tid = '' %}
+        {% set from_obj = none %}
+        {% set to_obj = none %}
+        {% if trigger is defined %}
+          {% set tid = trigger.id | default('', true) %}
+          {% if trigger.from_state is defined %}
+            {% set from_obj = trigger.from_state %}
+          {% endif %}
+          {% if trigger.to_state is defined %}
+            {% set to_obj = trigger.to_state %}
+          {% endif %}
+        {% endif %}
+        {% set from_raw = '' %}
+        {% set to_raw = raw %}
+        {% if from_obj is not none %}
+          {% set from_raw = from_obj.state | string | trim
+               | replace('%', '') | replace(' ', '') | replace(',', '.') %}
+        {% endif %}
+        {% if to_obj is not none %}
+          {% set to_raw = to_obj.state | string | trim
                | replace('%', '') | replace(' ', '') | replace(',', '.') %}
         {% endif %}
         {% set humidity_ok = is_number(raw)
              and (raw | float) >= 0
              and (raw | float) <= 100 %}
-        {% set prev_ok = is_number(prev_raw)
-             and (prev_raw | float) >= 0
-             and (prev_raw | float) <= 100 %}
-        {% if not humidity_ok or sw not in ['on', 'off'] or low >= high %}
-          none
-        {% elif (raw | float) > high and sw == 'off' %}
-          {% if tid != 'humidity_changed' or not prev_ok or (prev_raw | float) <= high %}
-            turn_on
+        {% set from_ok = is_number(from_raw)
+             and (from_raw | float) >= 0
+             and (from_raw | float) <= 100 %}
+        {% set to_ok = is_number(to_raw)
+             and (to_raw | float) >= 0
+             and (to_raw | float) <= 100 %}
+        {% set switch_from = from_obj.state if from_obj is not none else none %}
+        {% set ns = namespace(action='none') %}
+        {% if humidity_ok and sw in ['on', 'off'] and low < high %}
+          {% if tid == 'humidity_changed' %}
+            {% if not from_ok and to_ok %}
+              {% if (raw | float) > high and sw == 'off' %}
+                {% set ns.action = 'turn_on' %}
+              {% elif (raw | float) < low and sw == 'on' %}
+                {% set ns.action = 'turn_off' %}
+              {% endif %}
+            {% elif from_ok and to_ok %}
+              {% if (from_raw | float) <= high
+                    and (to_raw | float) > high
+                    and (raw | float) > high
+                    and sw == 'off' %}
+                {% set ns.action = 'turn_on' %}
+              {% elif (from_raw | float) >= low
+                    and (to_raw | float) < low
+                    and (raw | float) < low
+                    and sw == 'on' %}
+                {% set ns.action = 'turn_off' %}
+              {% endif %}
+            {% endif %}
+          {% elif tid == 'dehumidifier_available' %}
+            {% if switch_from is none or switch_from in ['unavailable', 'unknown'] %}
+              {% if (raw | float) > high and sw == 'off' %}
+                {% set ns.action = 'turn_on' %}
+              {% elif (raw | float) < low and sw == 'on' %}
+                {% set ns.action = 'turn_off' %}
+              {% endif %}
+            {% endif %}
           {% else %}
-            none
+            {% if (raw | float) > high and sw == 'off' %}
+              {% set ns.action = 'turn_on' %}
+            {% elif (raw | float) < low and sw == 'on' %}
+              {% set ns.action = 'turn_off' %}
+            {% endif %}
           {% endif %}
-        {% elif (raw | float) < low and sw == 'on' %}
-          {% if tid != 'humidity_changed' or not prev_ok or (prev_raw | float) >= low %}
-            turn_off
-          {% else %}
-            none
-          {% endif %}
-        {% else %}
-          none
         {% endif %}
+        {{ ns.action }}
 
   - choose:
-      # Zapnutie len ak je odvlhčovač stále vypnutý a vlhkosť stále nad hornou hranicou
       - conditions:
           - condition: template
             value_template: "{{ desired_action == 'turn_on' }}"
@@ -201,7 +219,6 @@ actions:
             target:
               entity_id: "{{ dehumidifier_switch }}"
 
-      # Vypnutie len ak je odvlhčovač stále zapnutý a vlhkosť stále pod dolnou hranicou
       - conditions:
           - condition: template
             value_template: "{{ desired_action == 'turn_off' }}"
@@ -223,8 +240,5 @@ actions:
             target:
               entity_id: "{{ dehumidifier_switch }}"
 
-    # desired_action == 'none' alebo zmena stavu pred príkazom → žiadna akcia
-
-# queued: ďalšia relevantná zmena sa nestratí, kým beží predchádzajúci beh
 mode: queued
 max: 25
