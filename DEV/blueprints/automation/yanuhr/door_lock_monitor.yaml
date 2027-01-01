@@ -1,0 +1,313 @@
+# Door & Lock Monitor V1.0. HA 2024.10.0+.
+# Jedna inštancia = jedny dvere alebo brána a voliteľný zámok.
+# Iba monitorovanie a notifikácie. Žiadne helpery, polling ani ovládanie zámku.
+
+blueprint:
+  name: Door & Lock Monitor V1.0
+  description: >
+    Monitoruje jedny dvere alebo bránu a voliteľný smart zámok.
+    Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí,
+    odomknutí, zaseknutí a voliteľne o nedostupnosti.
+
+    Súvisiace zmeny dverí a zámku zoskupí do jednej notifikácie.
+    Po odomknutí môže na obmedzený čas potlačiť bežné otvorenia a zatvorenia.
+    Zámok nikdy automaticky nezamyká ani neodomyká.
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+
+  input:
+    door_name:
+      name: Názov dverí alebo brány
+      description: Názov použitý v notifikáciách, napríklad Záhradná brána.
+      selector:
+        text: {}
+
+    door_sensor:
+      name: Senzor dverí
+      description: >
+        Kontaktný binary_sensor dverí, garáže alebo brány.
+        Stav on znamená otvorené, off znamená zatvorené.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+
+    lock_entity:
+      name: Smart zámok
+      description: Voliteľný zámok. Ak ostane prázdny, sledujú sa iba dvere alebo brána.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: lock
+
+    notification_services:
+      name: Notifikačné služby
+      description: Každú službu (napr. notify.mobile_app_xyz) na nový riadok
+      default: []
+      selector:
+        text:
+          multiple: true
+
+    group_seconds:
+      name: Okno zoskupenia udalostí
+      description: Krátke čakanie v sekundách. 0 zoskupovanie vypne.
+      default: 10
+      selector:
+        number:
+          min: 0
+          max: 60
+          step: 1
+          unit_of_measurement: s
+          mode: box
+
+    passage_minutes:
+      name: Okno voľného prechodu po odomknutí
+      description: Po odomknutí potlačí bežné otvorenia a zatvorenia. 0 funkcionalitu vypne.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 60
+          step: 1
+          unit_of_measurement: min
+          mode: box
+
+    notify_unavailable:
+      name: Upozorňovať na nedostupnosť
+      default: false
+      selector:
+        boolean: {}
+
+    unavailable_seconds:
+      name: Potvrdenie nedostupnosti
+      description: Nedostupnosť sa oznámi až keď trvá aspoň tento čas.
+      default: 120
+      selector:
+        number:
+          min: 10
+          max: 3600
+          step: 10
+          unit_of_measurement: s
+          mode: box
+
+triggers:
+  - trigger: state
+    entity_id: !input door_sensor
+    from: "off"
+    to: "on"
+    id: door_open
+
+  - trigger: state
+    entity_id: !input door_sensor
+    from: "on"
+    to: "off"
+    id: door_close
+
+  - trigger: state
+    entity_id: !input lock_entity
+    to: locked
+    not_from:
+      - unavailable
+      - unknown
+    id: lock_locked
+
+  - trigger: state
+    entity_id: !input lock_entity
+    to: unlocked
+    not_from:
+      - unavailable
+      - unknown
+    id: lock_unlocked
+
+  - trigger: state
+    entity_id: !input lock_entity
+    to: jammed
+    not_from: jammed
+    id: lock_jammed
+
+  - trigger: state
+    entity_id: !input door_sensor
+    to: unavailable
+    not_from: unavailable
+    for:
+      seconds: !input unavailable_seconds
+    id: door_unavailable
+
+  - trigger: state
+    entity_id: !input lock_entity
+    to: unavailable
+    not_from: unavailable
+    for:
+      seconds: !input unavailable_seconds
+    id: lock_unavailable
+
+  - trigger: state
+    entity_id: !input door_sensor
+    from: unavailable
+    to:
+      - "on"
+      - "off"
+    id: door_restored
+
+  - trigger: state
+    entity_id: !input lock_entity
+    from: unavailable
+    to:
+      - locked
+      - unlocked
+    id: lock_restored
+
+variables:
+  door_name: !input door_name
+  door_sensor: !input door_sensor
+  lock_entity: !input lock_entity
+  notify_services: !input notification_services
+  group_seconds: !input group_seconds
+  passage_minutes: !input passage_minutes
+  notify_unavailable: !input notify_unavailable
+  unavailable_seconds: !input unavailable_seconds
+
+# parallel: zaseknutie sa nestratí počas čakania na zoskupenie
+mode: parallel
+max: 10
+
+actions:
+  - variables:
+      run_id: >-
+        {%- if trigger is defined and trigger is not none and trigger.id is defined and trigger.id | string | trim not in ['', 'none', 'None'] -%}
+          {{- trigger.id | string | trim -}}
+        {%- else -%}
+          manual
+        {%- endif -%}
+
+      lock_id: >-
+        {%- set raw = lock_entity -%}
+        {%- if raw is string -%}
+          {{- raw | trim -}}
+        {%- elif raw is iterable and raw is not mapping and raw | length > 0 -%}
+          {{- raw | first | string | trim -}}
+        {%- endif -%}
+
+      notify_services_filtered: >-
+        {%- set list = [notify_services] if (notify_services is string) else (notify_services if (notify_services is iterable) else []) -%}
+        {{- list | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
+
+      trigger_ts: >-
+        {%- if trigger is defined and trigger is not none and trigger.to_state is defined and trigger.to_state is not none -%}
+          {{- as_timestamp(trigger.to_state.last_changed, 0) -}}
+        {%- else -%}
+          0
+        {%- endif -%}
+
+  - if:
+      - condition: template
+        value_template: "{{ run_id in ['manual', ''] or (notify_services_filtered | length == 0) }}"
+    then:
+      - stop: "Žiadna udalosť alebo notifikačná služba"
+
+  - if:
+      - condition: template
+        value_template: "{{ run_id in ['door_unavailable', 'lock_unavailable'] and not (notify_unavailable | bool(false)) }}"
+    then:
+      - stop: "Upozornenia na nedostupnosť sú vypnuté"
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ run_id in ['door_restored', 'lock_restored']
+             and (
+               not (notify_unavailable | bool(false))
+               or (
+                 trigger.from_state is defined
+                 and trigger.from_state is not none
+                 and (as_timestamp(now()) - as_timestamp(trigger.from_state.last_changed, 0))
+                     < (unavailable_seconds | int(120))
+               )
+             ) }}
+    then:
+      - stop: "Krátky výpadok bez potvrdenej nedostupnosti"
+
+  - if:
+      - condition: template
+        value_template: "{{ run_id != 'lock_jammed' and (lock_id | length > 0) and (group_seconds | int(0) > 0) and run_id in ['door_open', 'door_close', 'lock_locked', 'lock_unlocked'] }}"
+    then:
+      - delay:
+          seconds: "{{ group_seconds | int(0) }}"
+
+  - variables:
+      door_state: "{{ states(door_sensor) | string | lower }}"
+      lock_state: "{{ states(lock_id) | string | lower if (lock_id | length > 0) else '' }}"
+      door_changed: "{{ as_timestamp(states[door_sensor].last_changed, 0) if states[door_sensor] is not none else 0 }}"
+      lock_changed: "{{ as_timestamp(states[lock_id].last_changed, 0) if (lock_id | length > 0) and states[lock_id] is not none else 0 }}"
+      later_event: >-
+        {{ (lock_id | length > 0)
+           and run_id in ['door_open', 'door_close', 'lock_locked', 'lock_unlocked']
+           and (
+             (door_changed | float(0) > (trigger_ts | float(0) + 0.01))
+             or (lock_changed | float(0) > (trigger_ts | float(0) + 0.01))
+           ) }}
+      passage_active: >-
+        {{ (lock_id | length > 0)
+           and (passage_minutes | int(0) > 0)
+           and lock_state == 'unlocked'
+           and (((trigger_ts | float(0)) - (lock_changed | float(0))) < ((passage_minutes | int(0)) * 60)) }}
+      suppress_passage: >-
+        {{ (passage_active | bool(false))
+           and run_id in ['door_open', 'door_close']
+           and (((trigger_ts | float(0)) - (lock_changed | float(0))) > (group_seconds | int(0)))
+           and not (door_state == 'on' and lock_state == 'locked') }}
+      message_text: >-
+        {%- set name = (door_name | string | trim) if door_name else 'Dvere' -%}
+        {%- set door_ok = door_state in ['on', 'off'] -%}
+        {%- set lock_ok = lock_state in ['locked', 'unlocked'] -%}
+        {%- set msg = namespace(text='') -%}
+        {%- if run_id == 'lock_jammed' -%}
+          {%- set msg.text = name ~ ': zámok je zaseknutý.' -%}
+        {%- elif lock_state == 'jammed' -%}
+          {%- set msg.text = '' -%}
+        {%- elif run_id == 'door_unavailable' -%}
+          {%- set msg.text = name ~ ': senzor dverí je nedostupný.' -%}
+        {%- elif run_id == 'lock_unavailable' -%}
+          {%- set msg.text = name ~ ': zámok je nedostupný.' -%}
+        {%- elif run_id == 'door_restored' -%}
+          {%- set msg.text = name ~ ': dostupnosť senzora dverí bola obnovená.' -%}
+        {%- elif run_id == 'lock_restored' -%}
+          {%- set msg.text = name ~ ': dostupnosť zámku bola obnovená.' -%}
+        {%- elif lock_id | length == 0 -%}
+          {%- if door_state == 'on' -%}
+            {%- set msg.text = name ~ ' bola otvorená.' -%}
+          {%- elif door_state == 'off' -%}
+            {%- set msg.text = name ~ ' bola zatvorená.' -%}
+          {%- endif -%}
+        {%- elif door_state == 'off' and lock_state == 'locked' -%}
+          {%- set msg.text = name ~ ': zatvorené a zamknuté.' -%}
+        {%- elif door_state == 'off' and lock_state == 'unlocked' -%}
+          {%- set msg.text = name ~ ': zatvorené, ale odomknuté.' -%}
+        {%- elif door_state == 'on' and lock_state == 'unlocked' -%}
+          {%- set msg.text = name ~ ': otvorené a odomknuté.' -%}
+        {%- elif door_state == 'on' and lock_state == 'locked' -%}
+          {%- set msg.text = name ~ ': otvorené, ale zámok je zamknutý.' -%}
+        {%- elif door_ok and not lock_ok -%}
+          {%- set msg.text = name ~ ': ' ~ ('otvorené' if door_state == 'on' else 'zatvorené') ~ '.' -%}
+        {%- elif lock_ok and not door_ok -%}
+          {%- set msg.text = name ~ ': ' ~ ('zamknuté' if lock_state == 'locked' else 'odomknuté') ~ '.' -%}
+        {%- endif -%}
+        {{- msg.text | trim -}}
+
+  - if:
+      - condition: template
+        value_template: "{{ (later_event | bool(false)) or (suppress_passage | bool(false)) or (message_text | trim | length == 0) }}"
+    then:
+      - stop: "Neskoršia udalosť, voľný prechod alebo neznámy stav"
+
+  - repeat:
+      for_each: "{{ notify_services_filtered }}"
+      sequence:
+        - continue_on_error: true
+          action: "{{ repeat.item }}"
+          data:
+            title: "{{ door_name }}"
+            message: "{{ message_text }}"
