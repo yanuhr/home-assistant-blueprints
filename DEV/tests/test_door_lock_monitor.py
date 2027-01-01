@@ -871,6 +871,53 @@ def test_b05_concurrent_unlock_and_open_are_deterministic():
     assert "trigger.to_state.last_changed" in text
 
 
+def test_b06_mismatch_after_lock_restore_is_not_suppressed():
+    sim = MonitorSim(notify_unavailable=False)
+    restored = sim.fire(LOCK, "unavailable", "locked", at=T0)
+    opened = sim.fire(DOOR, "off", "on", at=T0 + 5)
+    assert messages(restored) == []
+    assert messages(opened) == ["Záhradná brána: otvorené, ale zámok je zamknutý."]
+
+
+def test_b07_unlock_notification_survives_return_to_unlocked():
+    sim = MonitorSim()
+
+    def during_delay(current: MonitorSim):
+        current.set_state(LOCK, "open", T0 + 3)
+        current.set_state(LOCK, "unlocked", T0 + 5)
+        current.set_state(DOOR, "on", T0 + 4)
+
+    unlock = sim.fire(LOCK, "locked", "unlocked", at=T0, during_delay=during_delay)
+    assert messages(unlock) == ["Záhradná brána: otvorené a odomknuté."]
+    assert sim.match_triggers(LOCK, "open", "unlocked") == []
+
+
+def test_b08_door_unavailable_after_open_keeps_recorded_event():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "locked", T0 - 40)
+
+    def during_delay(current: MonitorSim):
+        current.set_state(DOOR, "unavailable", T0 + 4)
+
+    opened = sim.fire(DOOR, "off", "on", at=T0, during_delay=during_delay)
+    assert messages(opened) == ["Záhradná brána: zaznamenané otvorenie."]
+    assert "zamknut" not in messages(opened)[0]
+
+
+def test_b09_standalone_door_uses_trigger_event_not_later_state():
+    sim = MonitorSim(lock_entity=[])
+    sim.set_state(DOOR, "off", T0 + 1)
+    result = sim.execute(
+        Trigger("door_open", DOOR, TriggerState(DOOR, "off", T0), TriggerState(DOOR, "on", T0))
+    )
+    assert result["sent"][0]["message"] == "Záhradná brána: otvorené."
+    sim.set_state(DOOR, "on", T0 + 3)
+    closed = sim.execute(
+        Trigger("door_close", DOOR, TriggerState(DOOR, "on", T0 + 2), TriggerState(DOOR, "off", T0 + 2))
+    )
+    assert closed["sent"][0]["message"] == "Záhradná brána: zatvorené."
+
+
 def test_production_door_blueprints_remain_unchanged():
     locks = subprocess.check_output(["git", "rev-parse", "HEAD:blueprints/automation/yanuhr/door_locks.yaml"], cwd=REPO, text=True).strip()
     doors = subprocess.check_output(["git", "rev-parse", "HEAD:blueprints/automation/yanuhr/open_close_doors.yaml"], cwd=REPO, text=True).strip()
