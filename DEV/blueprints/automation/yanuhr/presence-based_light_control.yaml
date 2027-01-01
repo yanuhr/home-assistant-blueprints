@@ -1,4 +1,4 @@
-# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V10.2
+# Autonómne osvetlenie miestnosti — Aqara FP2 + Eve Motion (PIR) — V10.3
 # Architektúra: jeden dlhodobo bežiaci controller (mode: single), interný stavový
 # automat prítomnosti (Layer A) a samostatná politika osvetlenia (Layer B).
 # Bez helperov, bez perzistentného úložiska. Runtime stav zaniká pri reštarte/reload.
@@ -8,8 +8,9 @@
 #
 # Čakanie: wait_template nad živými stavmi, timeout podľa najbližšieho časovača.
 # Snapshot/poll: zvyšková race medzi last live-read a commit/service zostáva.
-# V10.2: ohraničené okno návratu po potvrdenom odchode; praktická obnova po štarte;
-#        watchdog po obnove PIR; ohraničené retry príkazov; redší idle poll.
+# V10.3: štartovacie zosúladenie senzorov; init bez blokovania voliteľnou zónou;
+#        dokončenie návratu po začatí v okne; okno len po dôveryhodnom potvrdení;
+#        retry reset pri zmene politiky; PIR kontinuita bez recovery-as-motion.
 
 blueprint:
   name: Autonómne osvetlenie (FP2 + PIR)
@@ -29,6 +30,12 @@ blueprint:
     - Interferenčná zóna má nižšiu dôveru a len časovo ohraničené udržanie podľa PIR.
 
     - Odchod spúšťa krátky vacancy countdown; prísna anti-ghost obnova (default) vyžaduje čerstvý PIR.
+
+    - Po potvrdenom odchode môže krátke okno návratu obnoviť obsadenosť, ak hlavná zóna FP2
+      a nepretržitý PIR ON začnú potvrdenie ešte v okne. Recovery PIR do ON nie je pohyb.
+
+    - Nové okno návratu vzniká len po dôveryhodnom potvrdení so skutočným PIR, nie po samotnej
+      návratovej výnimke.
 
 
     **Roleta**
@@ -55,6 +62,8 @@ blueprint:
 
     - Runtime stav neprežije reštart HA ani reload automatizácie; štart však
       vyhodnotí aktuálne senzory a svetlo bez čakania na nový PIR pohyb.
+      Pri svetle ON a PIR ON krátko počká na oneskorené FP2. Nedostupná doplnková
+      zóna neblokuje potvrdenie z hlavnej zóny a PIR.
 
     - Snapshot + wait_template nezachytí spoľahlivo každý krátky medzikrok počas service callov.
 
@@ -216,7 +225,7 @@ blueprint:
           name: Timeout neistoty senzorov
           description: >
             Ak nedostatok spoľahlivých dát bráni rozhodnutiu o obsadenosti, po tomto čase
-            sa spustí vacancy politika. Nezávislé od startup UNVERIFIED recovery timeoutu.
+            sa spustí vacancy politika.
           default: 600
           selector:
             number:
@@ -361,14 +370,16 @@ actions:
       vacancy_deadline: 0
       interference_deadline: 0
       watchdog_deadline: 0
-      recovery_deadline: 0
       uncertainty_deadline: 0
       return_until: 0
       return_fp2_since: 0
+      return_armed: false
+      pir_hold_ok: false
       startup_fp2_since: 0
       startup_recovery_done: false
       watchdog_paused: false
       cmd_fail_count: 0
+      prev_time_allowed: ""
       pending_light_off_deadline: 0
       pending_cmd: ""
       pending_ack_until: 0
@@ -498,14 +509,16 @@ actions:
                 vacancy_deadline=vacancy_deadline | float(0),
                 interference_deadline=interference_deadline | float(0),
                 watchdog_deadline=watchdog_deadline | float(0),
-                recovery_deadline=recovery_deadline | float(0),
                 uncertainty_deadline=uncertainty_deadline | float(0),
                 return_until=return_until | float(0),
                 return_fp2_since=return_fp2_since | float(0),
+                return_armed=return_armed | bool,
+                pir_hold_ok=pir_hold_ok | bool,
                 startup_fp2_since=startup_fp2_since | float(0),
                 startup_recovery_done=startup_recovery_done | bool,
                 watchdog_paused=watchdog_paused | bool,
                 cmd_fail_count=cmd_fail_count | int(0),
+                prev_time_allowed=prev_time_allowed | default(''),
                 pending_light_off_deadline=pending_light_off_deadline | float(0),
                 pending_cmd=pending_cmd | default(''),
                 pending_ack_until=pending_ack_until | float(0),
@@ -545,19 +558,23 @@ actions:
                 {% set ns.pir_confirm_consumed = false %}
                 {% set ns.last_pir_motion_ts = now_ts %}
                 {% set ns.cycle_pir_rose = true %}
+                {% set ns.pir_hold_ok = true %}
+                {% if ns.occ_state == 'OCCUPIED' %}
+                  {% set ns.return_armed = true %}
+                {% endif %}
                 {% if ns.occ_state == 'PENDING_VACANCY' %}
                   {% set ns.vacancy_pir_until = now_ts + pir_win %}
                   {% set ns.pir_confirm_origin = 'vacancy' %}
-                {% elif ns.occ_state in ['VACANT', 'PENDING_CONFIRMATION', 'UNVERIFIED'] %}
-                  {# UNVERIFIED is not a confirmed session — fresh motion is entry evidence #}
+                {% elif ns.occ_state in ['VACANT', 'PENDING_CONFIRMATION'] %}
                   {% set ns.pir_confirm_origin = 'entry' %}
                 {% else %}
                   {% set ns.pir_confirm_origin = 'session' %}
                 {% endif %}
-                {% if wd_en and ns.occ_state in ['OCCUPIED', 'PENDING_VACANCY', 'UNVERIFIED'] %}
+                {% if wd_en and ns.occ_state in ['OCCUPIED', 'PENDING_VACANCY'] %}
                   {% set ns.watchdog_deadline = now_ts + wd_to %}
                 {% endif %}
               {% elif pir_fell %}
+                {% set ns.pir_hold_ok = false %}
                 {% if ns.pir_seen_on and not ns.pir_confirm_consumed and ns.last_pir_motion_ts > 0 %}
                   {% set ns.pir_confirm_until = [now_ts + pir_win, ns.last_pir_motion_ts + pir_win] | min %}
                 {% endif %}
@@ -566,6 +583,7 @@ actions:
                 {% set ns.pir_confirm_until = 0 %}
                 {% set ns.vacancy_pir_until = 0 %}
                 {% set ns.pir_confirm_origin = '' %}
+                {% set ns.pir_hold_ok = false %}
                 {% set ns.watchdog_paused = true %}
                 {% set ns.diag_debug = 'pir_unavailable_watchdog_paused' %}
               {% elif pir_recovered_to_off or pir_recovered_to_on %}
@@ -573,8 +591,9 @@ actions:
                 {% set ns.pir_confirm_until = 0 %}
                 {% set ns.vacancy_pir_until = 0 %}
                 {% set ns.pir_confirm_origin = '' %}
+                {% set ns.pir_hold_ok = false %}
                 {% set ns.watchdog_paused = false %}
-                {% if wd_en and ns.occ_state in ['OCCUPIED', 'PENDING_VACANCY', 'UNVERIFIED'] %}
+                {% if wd_en and ns.occ_state in ['OCCUPIED', 'PENDING_VACANCY'] %}
                   {% set ns.watchdog_deadline = now_ts + wd_to %}
                 {% endif %}
                 {% set ns.diag_debug = 'pir_recovery_no_motion' %}
@@ -630,7 +649,7 @@ actions:
                 {% elif (not z1_ok) or (pir_cfg and not pir_ok) %}
                   {% set fl.decision_blocked = true %}
                 {% endif %}
-              {% elif ns.occ_state in ['PENDING_CONFIRMATION', 'PENDING_VACANCY', 'UNVERIFIED'] %}
+              {% elif ns.occ_state in ['PENDING_CONFIRMATION', 'PENDING_VACANCY'] %}
                 {% set fl.decision_blocked = (not z1_ok) and ((not pir_cfg) or (not pir_ok)) %}
               {% endif %}
 
@@ -644,54 +663,70 @@ actions:
 
               {% if not ns.initialized %}
                 {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
-                    and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
-                    and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
-                {% set sensors_ready = z1_ok and ((not pir_cfg) or pir_ok) and ((not iz_cfg) or iz_ok) %}
-                {% if (not fres.ok) or (not sensors_ready) %}
-                  {# Unavailable sensors are not treated as OFF; wait and re-evaluate after recovery. #}
+                    and ((not pir_cfg) or states(pir_sensor_id) == pir_raw) %}
+                {% set sensors_ready = z1_ok and ((not pir_cfg) or pir_ok) %}
+                {% if not sensors_ready %}
+                  {# Required sensors unavailable: do not treat as OFF and do not fast-poll. #}
+                  {% set ns.diag_occ = 'init_waiting_sensors' %}
+                {% elif not fres.ok %}
                   {% set ns.defer_irreversible = true %}
-                  {% set ns.diag_occ = 'init_waiting_sensors' if not sensors_ready else 'init_stale_defer' %}
+                  {% set ns.diag_occ = 'init_stale_defer' %}
                 {% else %}
                   {% set ns.initialized = true %}
+                  {% set ns.startup_fp2_since = now_ts %}
                   {% set ns.diag_occ = 'init' %}
+                  {% if pir_on %}{% set ns.pir_hold_ok = true %}{% endif %}
                   {% if not pir_cfg %}
                     {% if main_retain %}
                       {% set ns.occ_state = 'OCCUPIED' %}
+                      {% set ns.return_armed = true %}
                     {% else %}
                       {% set ns.occ_state = 'VACANT' %}
                     {% endif %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
                   {% elif pir_ok and pir_on and main_retain %}
                     {# Startup both-ON exception: occupancy only; do NOT invent OFF→ON motion ts #}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.pir_seen_on = true %}
                     {% set ns.pir_confirm_consumed = true %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied_both_on' %}
                   {% elif light_on and main_retain %}
                     {# Restart with light already ON: keep existing occupancy, no new PIR pulse. #}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied_light_on' %}
                   {% elif main_retain and not light_on %}
                     {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
-                    {% set ns.startup_fp2_since = now_ts %}
                     {% set ns.diag_occ = 'init_startup_fp2_confirm' %}
+                  {% elif light_on and pir_ok and pir_on and not main_retain %}
+                    {# Delayed FP2 at startup: keep light ON and wait briefly for main-zone alignment. #}
+                    {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
+                    {% set ns.diag_occ = 'init_startup_align' %}
                   {% elif fp2_confirm_ok %}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.pir_confirm_consumed = true %}
                     {% set ns.pir_confirm_until = 0 %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% set ns.diag_occ = 'occupied' %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                   {% elif pir_confirm_live or iz_on %}
                     {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
                   {% else %}
                     {% set ns.occ_state = 'VACANT' %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
                   {% endif %}
                 {% endif %}
 
@@ -731,24 +766,6 @@ actions:
                   {% set ns.uncertainty_deadline = 0 %}
                 {% endif %}
 
-                {# UNVERIFIED recovery expiry: dual-sensor confirm required; FP2 alone cannot bypass #}
-                {% if ns.occ_state == 'UNVERIFIED' and ns.recovery_deadline > 0 and now_ts >= ns.recovery_deadline %}
-                  {% if not fp2_confirm_ok %}
-                    {% set ns.occ_state = 'PENDING_VACANCY' %}
-                    {% set ns.entered_vacancy_this_cycle = true %}
-                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
-                    {% if ns.cycle_pir_rose %}
-                      {% set ns.vacancy_pir_until = now_ts + pir_win %}
-                      {% set ns.pir_confirm_origin = 'vacancy' %}
-                    {% else %}
-                      {% set ns.vacancy_pir_until = 0 %}
-                    {% endif %}
-                    {% set ns.recovery_deadline = 0 %}
-                    {% set ns.invalidation_reason = 'recovery' %}
-                    {% set ns.diag_occ = 'recovery_timeout' %}
-                  {% endif %}
-                {% endif %}
-
                 {% if ns.occ_state == 'VACANT' %}
                   {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
                       and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
@@ -757,6 +774,7 @@ actions:
                     {% if main_retain and fres.ok %}
                       {% set ns.occ_state = 'OCCUPIED' %}
                       {% set ns.invalidation_reason = '' %}
+                      {% set ns.return_armed = true %}
                       {% set ns.diag_occ = 'occupied' %}
                     {% elif main_retain %}
                       {% set ns.defer_irreversible = true %}
@@ -770,6 +788,7 @@ actions:
                     {% set ns.invalidation_reason = '' %}
                     {% set ns.return_until = 0 %}
                     {% set ns.return_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% set ns.diag_occ = 'occupied' %}
                     {% if wd_en and ns.last_pir_motion_ts > 0 %}
                       {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
@@ -795,6 +814,7 @@ actions:
                     {% if main_retain and fres.ok %}
                       {% set ns.occ_state = 'OCCUPIED' %}
                       {% set ns.pending_light_off_deadline = 0 %}
+                      {% set ns.return_armed = true %}
                       {% set ns.diag_occ = 'occupied' %}
                     {% elif main_retain %}
                       {% set ns.defer_irreversible = true %}
@@ -811,6 +831,7 @@ actions:
                     {% set ns.invalidation_reason = '' %}
                     {% set ns.return_until = 0 %}
                     {% set ns.return_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% set ns.diag_occ = 'occupied' %}
                     {% if wd_en and ns.last_pir_motion_ts > 0 %}
                       {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
@@ -857,57 +878,9 @@ actions:
                     {% set ns.interference_deadline = 0 %}
                   {% endif %}
 
-                {% elif ns.occ_state == 'UNVERIFIED' %}
-                  {% set fres.ok = (states(zone1_sensor_id) == z1_raw)
-                      and ((not pir_cfg) or states(pir_sensor_id) == pir_raw)
-                      and ((not iz_cfg) or states(interference_zone_sensor_id) == iz_raw) %}
-                  {% if not pir_cfg %}
-                    {% if main_retain and fres.ok %}
-                      {% set ns.occ_state = 'OCCUPIED' %}
-                      {% set ns.recovery_deadline = 0 %}
-                      {% set ns.diag_occ = 'occupied' %}
-                    {% elif main_retain %}
-                      {% set ns.defer_irreversible = true %}
-                    {% elif not main_retain and z1_ok %}
-                      {% set ns.occ_state = 'PENDING_VACANCY' %}
-                      {% set ns.entered_vacancy_this_cycle = true %}
-                      {% set ns.vacancy_deadline = now_ts + vac_delay %}
-                      {% if ns.cycle_pir_rose %}
-                        {% set ns.vacancy_pir_until = now_ts + pir_win %}
-                        {% set ns.pir_confirm_origin = 'vacancy' %}
-                      {% else %}
-                        {% set ns.vacancy_pir_until = 0 %}
-                      {% endif %}
-                      {% set ns.recovery_deadline = 0 %}
-                      {% set ns.invalidation_reason = 'recovery' %}
-                    {% endif %}
-                  {% elif fp2_confirm_ok and fres.ok %}
-                    {% set ns.occ_state = 'OCCUPIED' %}
-                    {% set ns.pir_confirm_consumed = true %}
-                    {% set ns.pir_confirm_until = 0 %}
-                    {% set ns.pir_confirm_origin = '' %}
-                    {% set ns.vacancy_pir_until = 0 %}
-                    {% set ns.recovery_deadline = 0 %}
-                    {% set ns.diag_occ = 'occupied' %}
-                    {% if wd_en and ns.last_pir_motion_ts > 0 %}
-                      {% set ns.watchdog_deadline = ns.last_pir_motion_ts + wd_to %}
-                    {% elif wd_en %}
-                      {% set ns.watchdog_deadline = now_ts + wd_to %}
-                    {% endif %}
-                  {% elif fp2_confirm_ok %}
-                    {% set ns.defer_irreversible = true %}
-                  {% elif z1_ok and not main_retain and pir_ok and not pir_on %}
-                    {% set ns.occ_state = 'PENDING_VACANCY' %}
-                    {% set ns.entered_vacancy_this_cycle = true %}
-                    {% set ns.vacancy_deadline = now_ts + vac_delay %}
-                    {% set ns.vacancy_pir_until = 0 %}
-                    {% set ns.recovery_deadline = 0 %}
-                    {% set ns.invalidation_reason = 'recovery' %}
-                    {% set ns.diag_debug = 'unverified_to_vacancy' %}
-                  {% endif %}
                 {% endif %}
 
-                {# PENDING_VACANCY always evaluated after OCCUPIED/UNVERIFIED so vac_delay=0 can complete same cycle #}
+                {# PENDING_VACANCY always evaluated after OCCUPIED so vac_delay=0 can complete same cycle #}
                 {% if ns.occ_state == 'PENDING_VACANCY' %}
                   {% if ns.entered_vacancy_this_cycle and ns.cycle_pir_rose %}
                     {% set ns.vacancy_pir_until = now_ts + pir_win %}
@@ -965,6 +938,9 @@ actions:
                     {% set ns.pir_confirm_until = 0 %}
                     {% set ns.pir_confirm_origin = '' %}
                     {% set ns.invalidation_reason = '' %}
+                    {% if ns.cycle_pir_rose %}
+                      {% set ns.return_armed = true %}
+                    {% endif %}
                     {% set ns.diag_occ = 'occupied' %}
                     {% set ns.diag_debug = 'dropout_recovered' if rc.via_dropout else 'vacancy_recovered' %}
                     {% if wd_en and ns.last_pir_motion_ts > 0 %}
@@ -1009,13 +985,14 @@ actions:
                         {% set ns.interference_deadline = 0 %}
                         {% set ns.pending_light_off_deadline = 0 %}
                         {% set ns.invalidation_reason = '' %}
-                        {% if depart_trusted %}
+                        {% if depart_trusted and ns.return_armed %}
                           {% set ns.return_until = now_ts + ret_win %}
                           {% set ns.return_fp2_since = 0 %}
                         {% else %}
                           {% set ns.return_until = 0 %}
                           {% set ns.return_fp2_since = 0 %}
                         {% endif %}
+                        {% set ns.return_armed = false %}
                         {% set ns.diag_occ = 'vacant' %}
                         {% set ns.desired = 'off' %}
                         {% set ns.reason = 'vacancy' %}
@@ -1025,9 +1002,26 @@ actions:
                 {% endif %}
               {% endif %}
 
-              {# One-time startup FP2 confirmation when light is OFF and PIR is quiet. #}
+              {# One-time startup alignment / FP2 confirmation. #}
               {% if ns.initialized and not ns.startup_recovery_done %}
-                {% if main_retain and pir_ok and (not pir_on) %}
+                {% set startup_expired = ns.startup_fp2_since > 0 and (now_ts - ns.startup_fp2_since) >= start_confirm %}
+                {% if main_retain and pir_ok and pir_on %}
+                  {% set ns.occ_state = 'OCCUPIED' %}
+                  {% set ns.startup_recovery_done = true %}
+                  {% set ns.startup_fp2_since = 0 %}
+                  {% set ns.return_armed = true %}
+                  {% set ns.pending_light_off_deadline = 0 %}
+                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                  {% set ns.diag_occ = 'init_occupied_both_on' %}
+                {% elif main_retain and light_on %}
+                  {% set ns.occ_state = 'OCCUPIED' %}
+                  {% set ns.startup_recovery_done = true %}
+                  {% set ns.startup_fp2_since = 0 %}
+                  {% set ns.return_armed = true %}
+                  {% set ns.pending_light_off_deadline = 0 %}
+                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
+                  {% set ns.diag_occ = 'init_occupied_light_on' %}
+                {% elif main_retain and pir_ok and (not pir_on) %}
                   {% if ns.startup_fp2_since <= 0 %}
                     {% set ns.startup_fp2_since = now_ts %}
                   {% endif %}
@@ -1035,56 +1029,67 @@ actions:
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.startup_recovery_done = true %}
                     {% set ns.startup_fp2_since = 0 %}
+                    {% set ns.return_armed = true %}
                     {% set ns.pending_light_off_deadline = 0 %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'init_occupied_startup_fp2' %}
                   {% else %}
                     {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
                   {% endif %}
-                {% elif main_retain and pir_ok and pir_on %}
-                  {% set ns.occ_state = 'OCCUPIED' %}
-                  {% set ns.startup_recovery_done = true %}
-                  {% set ns.startup_fp2_since = 0 %}
-                  {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
-                  {% set ns.diag_occ = 'init_occupied_both_on' %}
+                {% elif light_on and pir_ok and pir_on and (not main_retain) and (not startup_expired) %}
+                  {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
+                  {% set ns.diag_occ = 'init_startup_align' %}
                 {% else %}
-                  {% set ns.startup_fp2_since = 0 %}
-                  {% if z1_ok and (not main_retain) and ((not pir_cfg) or (pir_ok and not pir_on)) %}
+                  {% if startup_expired or (z1_ok and (not main_retain) and ((not pir_cfg) or (pir_ok and not pir_on))) %}
                     {% set ns.startup_recovery_done = true %}
+                    {% set ns.startup_fp2_since = 0 %}
+                    {% if ns.occ_state != 'OCCUPIED' and (not main_retain) %}
+                      {% set ns.occ_state = 'VACANT' %}
+                    {% endif %}
                   {% endif %}
                 {% endif %}
               {% endif %}
 
               {# Bounded return window after a trusted confirmed departure. #}
-              {% if ns.return_until > 0 and now_ts >= ns.return_until %}
+              {% set return_hold_ok = main_retain and pir_ok and pir_on and ns.pir_hold_ok %}
+              {% set return_confirm_open = ns.return_fp2_since > 0 and return_hold_ok
+                  and (ns.return_until <= 0 or ns.return_fp2_since < ns.return_until) %}
+              {% if ns.return_until > 0 and now_ts >= ns.return_until and not return_confirm_open %}
                 {% set ns.return_until = 0 %}
                 {% set ns.return_fp2_since = 0 %}
-              {% elif ns.initialized and ns.return_until > now_ts and ns.occ_state in ['VACANT', 'PENDING_CONFIRMATION'] %}
-                {% if main_retain and pir_ok and pir_on %}
-                  {% if ns.return_fp2_since <= 0 %}
+              {% endif %}
+              {% if ns.initialized and ns.occ_state in ['VACANT', 'PENDING_CONFIRMATION']
+                  and (ns.return_until > now_ts or return_confirm_open) %}
+                {% if return_hold_ok %}
+                  {% if ns.return_fp2_since <= 0 and ns.return_until > now_ts %}
                     {% set ns.return_fp2_since = now_ts %}
                   {% endif %}
-                  {% if (now_ts - ns.return_fp2_since) >= ret_confirm %}
+                  {% if ns.return_fp2_since > 0 and (now_ts - ns.return_fp2_since) >= ret_confirm %}
                     {% set ns.occ_state = 'OCCUPIED' %}
                     {% set ns.return_until = 0 %}
                     {% set ns.return_fp2_since = 0 %}
+                    {% set ns.return_armed = false %}
                     {% set ns.pending_light_off_deadline = 0 %}
                     {% set ns.invalidation_reason = '' %}
                     {% if wd_en %}{% set ns.watchdog_deadline = now_ts + wd_to %}{% endif %}
                     {% set ns.diag_occ = 'occupied' %}
                     {% set ns.diag_debug = 'return_window_recovered' %}
-                  {% else %}
+                  {% elif ns.return_fp2_since > 0 %}
                     {% set ns.occ_state = 'PENDING_CONFIRMATION' %}
                     {% set ns.diag_debug = 'return_window_confirming' %}
                   {% endif %}
                 {% else %}
                   {% set ns.return_fp2_since = 0 %}
+                  {% if ns.return_until > 0 and now_ts >= ns.return_until %}
+                    {% set ns.return_until = 0 %}
+                  {% endif %}
                 {% endif %}
               {% endif %}
 
               {# Unconfirmed-light OFF for all PENDING_CONFIRMATION entry paths (incl. vac_delay=0) #}
-              {% set return_confirming = ns.return_fp2_since > 0 and ns.return_until > now_ts %}
-              {% if ns.occ_state == 'PENDING_CONFIRMATION' and light_on and not return_confirming %}
+              {% set return_confirming = ns.return_fp2_since > 0 %}
+              {% set startup_holding = ns.initialized and (not ns.startup_recovery_done) %}
+              {% if ns.occ_state == 'PENDING_CONFIRMATION' and light_on and not return_confirming and not startup_holding %}
                 {% if ns.pending_light_off_deadline <= 0 %}
                   {% set ns.pending_light_off_deadline = now_ts + vac_delay %}
                 {% endif %}
@@ -1180,10 +1185,7 @@ actions:
                 {% set ns.pending_cmd_reason = '' %}
                 {% set ns.cmd_fail_count = 0 %}
               {% endif %}
-              {% if prev_z1 != '' and (prev_z1 != z1_raw or prev_pir != pir_raw or prev_cover != cover_raw or prev_light != light_raw) %}
-                {% set ns.cmd_fail_count = 0 %}
-              {% endif %}
-              {% if ns.desired in ['on', 'off'] and ns.last_cmd_dir != '' and ns.desired != ns.last_cmd_dir %}
+              {% if prev_z1 != '' and (prev_z1 != z1_raw or prev_pir != pir_raw or prev_iz != iz_raw or prev_cover != cover_raw or prev_light != light_raw) %}
                 {% set ns.cmd_fail_count = 0 %}
               {% endif %}
 
@@ -1198,12 +1200,14 @@ actions:
                   and time_allowed_live
                   and (not ns.manual_suppress) %}
 
-              {% if not ns.initialized %}
-                {% set ns.desired = '' %}
-              {% elif cover_forces_off %}
+              {% if cover_forces_off %}
                 {% set ns.desired = 'off' %}
                 {% set ns.reason = 'cover_open' %}
                 {% set ns.cover_off_priority = true %}
+              {% elif not ns.initialized %}
+                {% set ns.desired = '' %}
+              {% elif ns.initialized and (not ns.startup_recovery_done) and light_on and pir_on and (not main_retain) %}
+                {% set ns.desired = '' %}
               {% elif ns.desired == 'off' and ns.reason in ['vacancy', 'unconfirmed_light'] %}
                 {# keep #}
               {% elif ns.occ_state == 'VACANT' %}
@@ -1223,6 +1227,13 @@ actions:
                   {% set ns.desired = '' %}
                 {% endif %}
               {% endif %}
+              {% if ns.prev_time_allowed != '' and ((ns.prev_time_allowed | bool) != time_allowed_live) %}
+                {% set ns.cmd_fail_count = 0 %}
+              {% endif %}
+              {% if ns.desired in ['on', 'off'] and ns.last_cmd_dir != '' and ns.desired != ns.last_cmd_dir %}
+                {% set ns.cmd_fail_count = 0 %}
+              {% endif %}
+              {% set ns.prev_time_allowed = time_allowed_live %}
 
               {# --- 3) Obsolete-command correction against CURRENT policy --- #}
               {% if ns.obsolete_effect != '' %}
@@ -1367,8 +1378,6 @@ actions:
                     {% set ns.diag_block_reason = 'cover_not_eligible' %}
                   {% elif fl.decision_blocked %}
                     {% set ns.diag_block_reason = 'sensor_uncertainty' %}
-                  {% elif ns.occ_state == 'UNVERIFIED' %}
-                    {% set ns.diag_block_reason = 'startup_unverified' %}
                   {% elif ns.occ_state == 'PENDING_VACANCY' %}
                     {% if ns.reject_ghost %}
                       {% set ns.diag_block_reason = 'strict_recovery_rejected' %}
@@ -1410,7 +1419,6 @@ actions:
               {% if ns.vacancy_deadline > now_ts %}{% set dl.items = dl.items + [ns.vacancy_deadline] %}{% endif %}
               {% if ns.interference_deadline > now_ts %}{% set dl.items = dl.items + [ns.interference_deadline] %}{% endif %}
               {% if ns.watchdog_deadline > now_ts %}{% set dl.items = dl.items + [ns.watchdog_deadline] %}{% endif %}
-              {% if ns.recovery_deadline > now_ts %}{% set dl.items = dl.items + [ns.recovery_deadline] %}{% endif %}
               {% if ns.uncertainty_deadline > now_ts %}{% set dl.items = dl.items + [ns.uncertainty_deadline] %}{% endif %}
               {% if ns.pir_confirm_until > now_ts %}{% set dl.items = dl.items + [ns.pir_confirm_until] %}{% endif %}
               {% if ns.vacancy_pir_until > now_ts %}{% set dl.items = dl.items + [ns.vacancy_pir_until] %}{% endif %}
@@ -1472,14 +1480,16 @@ actions:
                   'vacancy_deadline': ns.vacancy_deadline,
                   'interference_deadline': ns.interference_deadline,
                   'watchdog_deadline': ns.watchdog_deadline,
-                  'recovery_deadline': ns.recovery_deadline,
                   'uncertainty_deadline': ns.uncertainty_deadline,
                   'return_until': ns.return_until,
                   'return_fp2_since': ns.return_fp2_since,
+                  'return_armed': ns.return_armed,
+                  'pir_hold_ok': ns.pir_hold_ok,
                   'startup_fp2_since': ns.startup_fp2_since,
                   'startup_recovery_done': ns.startup_recovery_done,
                   'watchdog_paused': ns.watchdog_paused,
                   'cmd_fail_count': ns.cmd_fail_count,
+                  'prev_time_allowed': ns.prev_time_allowed,
                   'pending_light_off_deadline': ns.pending_light_off_deadline,
                   'pending_cmd': ns.pending_cmd,
                   'pending_ack_until': ns.pending_ack_until,
@@ -1532,14 +1542,16 @@ actions:
             vacancy_deadline: "{{ eval.vacancy_deadline }}"
             interference_deadline: "{{ eval.interference_deadline }}"
             watchdog_deadline: "{{ eval.watchdog_deadline }}"
-            recovery_deadline: "{{ eval.recovery_deadline }}"
             uncertainty_deadline: "{{ eval.uncertainty_deadline }}"
             return_until: "{{ eval.return_until }}"
             return_fp2_since: "{{ eval.return_fp2_since }}"
+            return_armed: "{{ eval.return_armed }}"
+            pir_hold_ok: "{{ eval.pir_hold_ok }}"
             startup_fp2_since: "{{ eval.startup_fp2_since }}"
             startup_recovery_done: "{{ eval.startup_recovery_done }}"
             watchdog_paused: "{{ eval.watchdog_paused }}"
             cmd_fail_count: "{{ eval.cmd_fail_count }}"
+            prev_time_allowed: "{{ eval.prev_time_allowed }}"
             pending_light_off_deadline: "{{ eval.pending_light_off_deadline }}"
             pending_cmd: "{{ eval.pending_cmd }}"
             pending_ack_until: "{{ eval.pending_ack_until }}"
@@ -1758,13 +1770,11 @@ actions:
                       {% set p.parts = p.parts + ['Watchdog hlavnej zóny vypršal — vacancy countdown.'] %}
                     {% elif diag_occ == 'uncertainty_timeout' %}
                       {% set p.parts = p.parts + ['Timeout neistoty senzorov — vacancy politika.'] %}
-                    {% elif diag_occ == 'recovery_timeout' %}
-                      {% set p.parts = p.parts + ['Timeout UNVERIFIED recovery — vacancy politika.'] %}
                     {% elif diag_occ == 'interference_timeout' %}
                       {% set p.parts = p.parts + ['Timeout interferenčnej zóny.'] %}
                     {% elif diag_occ == 'manual_suppress' %}
                       {% set p.parts = p.parts + ['Manuálne OFF — potlačené opätovné zapnutie do konca session.'] %}
-                    {% elif diag_occ in ['init', 'init_unverified', 'init_occupied_both_on', 'init_unverified_unavailable', 'init_waiting_sensors', 'init_occupied_light_on', 'init_startup_fp2_confirm', 'init_occupied_startup_fp2'] %}
+                    {% elif diag_occ in ['init', 'init_occupied_both_on', 'init_waiting_sensors', 'init_occupied_light_on', 'init_startup_fp2_confirm', 'init_occupied_startup_fp2', 'init_startup_align'] %}
                       {% set p.parts = p.parts + ['Inicializácia: ' ~ diag_occ ~ ' / stav=' ~ occ_state ~ '.'] %}
                     {% else %}
                       {% set p.parts = p.parts + [diag_occ] %}

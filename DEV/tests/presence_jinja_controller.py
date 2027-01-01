@@ -1,4 +1,4 @@
-"""Evaluate the real presence-based_light_control V10.2 YAML Jinja templates."""
+"""Evaluate the real presence-based_light_control V10.3 YAML Jinja templates."""
 from __future__ import annotations
 
 import ast
@@ -153,6 +153,7 @@ class ControllerSim:
         self.on_cond = self.env.from_string(on_src)
         self.off_cond = self.env.from_string(off_src)
         self.commands: list[str] = []
+        self.rejected_commands: list[str] = []
 
     @staticmethod
     def base_rt() -> dict:
@@ -167,14 +168,16 @@ class ControllerSim:
             "vacancy_deadline": 0,
             "interference_deadline": 0,
             "watchdog_deadline": 0,
-            "recovery_deadline": 0,
             "uncertainty_deadline": 0,
             "return_until": 0,
             "return_fp2_since": 0,
+            "return_armed": False,
+            "pir_hold_ok": False,
             "startup_fp2_since": 0,
             "startup_recovery_done": False,
             "watchdog_paused": False,
             "cmd_fail_count": 0,
+            "prev_time_allowed": "",
             "pending_light_off_deadline": 0,
             "pending_cmd": "",
             "pending_ack_until": 0,
@@ -204,6 +207,12 @@ class ControllerSim:
     def restart(self) -> None:
         self.rt = self.base_rt()
         self.commands.clear()
+        self.rejected_commands.clear()
+
+    def advance_wait(self, apply_dispatch: bool = True, ack_light: bool = True) -> dict:
+        wait_s = float(self.rt.get("wait_s") or self.cfg["idle_wait_seconds"])
+        self.ts += max(wait_s, 0.25)
+        return self.run(apply_dispatch=apply_dispatch, ack_light=ack_light)
 
     def run(self, apply_dispatch: bool = True, ack_light: bool = True) -> dict:
         ctx = {
@@ -250,14 +259,16 @@ class ControllerSim:
             "vacancy_deadline",
             "interference_deadline",
             "watchdog_deadline",
-            "recovery_deadline",
             "uncertainty_deadline",
             "return_until",
             "return_fp2_since",
+            "return_armed",
+            "pir_hold_ok",
             "startup_fp2_since",
             "startup_recovery_done",
             "watchdog_paused",
             "cmd_fail_count",
+            "prev_time_allowed",
             "pending_light_off_deadline",
             "pending_cmd",
             "pending_ack_until",
@@ -298,7 +309,10 @@ class ControllerSim:
         self.rt["_reason"] = ev.get("reason", "")
         if apply_dispatch and ev.get("dispatch") in ("on", "off"):
             light = self.entities.get(self.cfg["target_light_id"], "unknown")
-            if light in ("on", "off") and light != ev["dispatch"]:
+            allowed = self.action_on_ok() if ev["dispatch"] == "on" else self.action_off_ok()
+            if not allowed:
+                self.rejected_commands.append(ev["dispatch"])
+            elif light in ("on", "off") and light != ev["dispatch"]:
                 self.rt["pending_cmd"] = ev["dispatch"]
                 self.rt["pending_ack_until"] = self.ts + float(self.cfg["cmd_ack_seconds"])
                 self.rt["pending_cmd_reason"] = ev.get("reason", "")
