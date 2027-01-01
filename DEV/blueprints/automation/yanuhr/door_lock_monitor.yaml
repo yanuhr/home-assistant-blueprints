@@ -1,11 +1,12 @@
 # Door & Lock Monitor V1.0. HA 2024.10.0+.
-# Jedna inštancia = jedny dvere alebo brána a voliteľný zámok.
+# Jedna inštancia = jedny dvere alebo brána a najviac jeden voliteľný zámok.
 # Iba monitorovanie a notifikácie. Žiadne helpery, polling ani ovládanie zámku.
+# last_changed zámku je praktický odhad okna voľného prechodu, nie presná história odomknutí.
 
 blueprint:
   name: Door & Lock Monitor V1.0
   description: >
-    Monitoruje jedny dvere alebo bránu a voliteľný smart zámok.
+    Monitoruje jedny dvere alebo bránu a najviac jeden voliteľný smart zámok.
     Posiela krátke slovenské notifikácie o otvorení, zatvorení, zamknutí,
     odomknutí, zaseknutí a voliteľne o nedostupnosti.
 
@@ -35,11 +36,11 @@ blueprint:
 
     lock_entity:
       name: Smart zámok
-      description: Voliteľný zámok. Ak ostane prázdny, sledujú sa iba dvere alebo brána.
+      description: Najviac jeden voliteľný zámok. Ak ostane prázdny, sledujú sa iba dvere alebo brána.
       default: []
       selector:
         entity:
-          multiple: true
+          multiple: false
           filter:
             - domain: lock
 
@@ -120,6 +121,8 @@ triggers:
     not_from:
       - unavailable
       - unknown
+      - open
+      - opening
     id: lock_unlocked
 
   - trigger: state
@@ -202,11 +205,36 @@ actions:
           0
         {%- endif -%}
 
+      trigger_entity: >-
+        {%- if trigger is defined and trigger is not none and trigger.entity_id is defined and trigger.entity_id is not none -%}
+          {{- trigger.entity_id | string | trim -}}
+        {%- else -%}
+          {{ '' }}
+        {%- endif -%}
+
   - if:
       - condition: template
         value_template: "{{ run_id in ['manual', ''] or (notify_services_filtered | length == 0) }}"
     then:
       - stop: "Žiadna udalosť alebo notifikačná služba"
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger is not none
+             and (trigger.from_state is not defined or trigger.from_state is none) }}
+    then:
+      - stop: "Prvá registrácia entity bez predchádzajúceho stavu"
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ (trigger_entity | length > 0)
+             and (lock_id | length > 0)
+             and trigger_entity.startswith('lock.')
+             and trigger_entity != lock_id }}
+    then:
+      - stop: "Udalosť patrí inému zámku"
 
   - if:
       - condition: template
@@ -223,12 +251,17 @@ actions:
                or (
                  trigger.from_state is defined
                  and trigger.from_state is not none
-                 and (as_timestamp(now()) - as_timestamp(trigger.from_state.last_changed, 0))
+                 and trigger.to_state is defined
+                 and trigger.to_state is not none
+                 and (as_timestamp(trigger.to_state.last_changed, 0) - as_timestamp(trigger.from_state.last_changed, 0))
                      < (unavailable_seconds | int(120))
                )
              ) }}
     then:
       - stop: "Krátky výpadok bez potvrdenej nedostupnosti"
+
+  - variables:
+      lock_state_at_trigger: "{{ states(lock_id) | string | lower if (lock_id | length > 0) else '' }}"
 
   - if:
       - condition: template
@@ -242,13 +275,35 @@ actions:
       lock_state: "{{ states(lock_id) | string | lower if (lock_id | length > 0) else '' }}"
       door_changed: "{{ as_timestamp(states[door_sensor].last_changed, 0) if states[door_sensor] is not none else 0 }}"
       lock_changed: "{{ as_timestamp(states[lock_id].last_changed, 0) if (lock_id | length > 0) and states[lock_id] is not none else 0 }}"
-      later_event: >-
-        {{ (lock_id | length > 0)
-           and run_id in ['door_open', 'door_close', 'lock_locked', 'lock_unlocked']
-           and (
-             (door_changed | float(0) > (trigger_ts | float(0) + 0.01))
-             or (lock_changed | float(0) > (trigger_ts | float(0) + 0.01))
-           ) }}
+      skip_group: >-
+        {%- set group = group_seconds | int(0) -%}
+        {%- set ts = trigger_ts | float(0) -%}
+        {%- set lock_ready = lock_state in ['locked', 'unlocked'] -%}
+        {%- if run_id in ['lock_locked', 'lock_unlocked'] -%}
+          {{- lock_ready and (lock_changed | float(0) > ts) -}}
+        {%- elif run_id in ['door_open', 'door_close'] and (lock_id | length > 0) -%}
+          {%- set lock_delta = ts - (lock_changed | float(0)) -%}
+          {%- set lock_changed_state = lock_state != (lock_state_at_trigger | string | lower) -%}
+          {%- set trigger_lock_relevant = (lock_state_at_trigger | string | lower) in ['locked', 'unlocked', 'locking', 'unlocking', 'jammed'] -%}
+          {%- set lock_owns = lock_ready and (
+                (lock_delta >= 0 and lock_delta <= group)
+                or (
+                  (lock_changed | float(0) > ts)
+                  and lock_changed_state
+                  and trigger_lock_relevant
+                )
+              ) -%}
+          {%- set later_door = (door_changed | float(0) > ts) -%}
+          {%- set later_door_passage = (
+                (passage_minutes | int(0) > 0)
+                and lock_state == 'unlocked'
+                and (((door_changed | float(0)) - (lock_changed | float(0))) < ((passage_minutes | int(0)) * 60))
+                and (((door_changed | float(0)) - (lock_changed | float(0))) > group)
+              ) -%}
+          {{- lock_owns or (later_door and not later_door_passage) -}}
+        {%- else -%}
+          {{- false -}}
+        {%- endif -%}
       passage_active: >-
         {{ (lock_id | length > 0)
            and (passage_minutes | int(0) > 0)
@@ -266,8 +321,6 @@ actions:
         {%- set msg = namespace(text='') -%}
         {%- if run_id == 'lock_jammed' -%}
           {%- set msg.text = name ~ ': zámok je zaseknutý.' -%}
-        {%- elif lock_state == 'jammed' -%}
-          {%- set msg.text = '' -%}
         {%- elif run_id == 'door_unavailable' -%}
           {%- set msg.text = name ~ ': senzor dverí je nedostupný.' -%}
         {%- elif run_id == 'lock_unavailable' -%}
@@ -278,9 +331,9 @@ actions:
           {%- set msg.text = name ~ ': dostupnosť zámku bola obnovená.' -%}
         {%- elif lock_id | length == 0 -%}
           {%- if door_state == 'on' -%}
-            {%- set msg.text = name ~ ' bola otvorená.' -%}
+            {%- set msg.text = name ~ ': otvorené.' -%}
           {%- elif door_state == 'off' -%}
-            {%- set msg.text = name ~ ' bola zatvorená.' -%}
+            {%- set msg.text = name ~ ': zatvorené.' -%}
           {%- endif -%}
         {%- elif door_state == 'off' and lock_state == 'locked' -%}
           {%- set msg.text = name ~ ': zatvorené a zamknuté.' -%}
@@ -299,9 +352,13 @@ actions:
 
   - if:
       - condition: template
-        value_template: "{{ (later_event | bool(false)) or (suppress_passage | bool(false)) or (message_text | trim | length == 0) }}"
+        value_template: >-
+          {{ (skip_group | bool(false))
+             or (suppress_passage | bool(false))
+             or (message_text | trim | length == 0)
+             or (run_id in ['lock_locked', 'lock_unlocked'] and lock_state == 'jammed') }}
     then:
-      - stop: "Neskoršia udalosť, voľný prechod alebo neznámy stav"
+      - stop: "Nahradené relevantnou udalosťou, voľný prechod alebo neznámy stav"
 
   - repeat:
       for_each: "{{ notify_services_filtered }}"

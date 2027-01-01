@@ -154,6 +154,25 @@ class MonitorSim:
             return str(raw[0]).strip()
         return ""
 
+    def decision_run(
+        self,
+        trigger_id: str,
+        entity_id: str,
+        from_state: str,
+        to_state: str,
+        trigger_ts: float,
+        now_ts: float,
+    ) -> dict:
+        self.now_ts = now_ts
+        return self.execute(
+            Trigger(
+                trigger_id,
+                entity_id,
+                TriggerState(entity_id, from_state, trigger_ts - 1),
+                TriggerState(entity_id, to_state, trigger_ts),
+            )
+        )
+
     def set_state(self, entity_id: str, state: str, last_changed: float | None = None, attributes: dict | None = None):
         previous = self.entities.get(entity_id)
         changed = self.now_ts if last_changed is None else last_changed
@@ -372,6 +391,7 @@ def test_blueprint_structure_and_optional_lock():
     assert data["blueprint"]["name"] == "Door & Lock Monitor V1.0"
     assert data["mode"] == "parallel"
     assert data["blueprint"]["input"]["lock_entity"]["default"] == []
+    assert data["blueprint"]["input"]["lock_entity"]["selector"]["entity"]["multiple"] is False
     assert data["blueprint"]["input"]["group_seconds"]["default"] == 10
     assert data["blueprint"]["input"]["passage_minutes"]["default"] == 5
     assert data["blueprint"]["input"]["unavailable_seconds"]["default"] == 120
@@ -393,17 +413,17 @@ def test_blueprint_structure_and_optional_lock():
 def test_standalone_gate_open_and_close():
     sim = MonitorSim(lock_entity=[], door_name="Záhradná brána")
     opened = sim.fire(DOOR, "off", "on", at=T0)
-    assert messages(opened) == ["Záhradná brána bola otvorená."]
+    assert messages(opened) == ["Záhradná brána: otvorené."]
     assert opened[0]["delayed"] is None
     closed = sim.fire(DOOR, "on", "off", at=T0 + 5)
-    assert messages(closed) == ["Záhradná brána bola zatvorená."]
+    assert messages(closed) == ["Záhradná brána: zatvorené."]
 
 
 def test_garage_close_message_and_no_lock_grouping():
     sim = MonitorSim(lock_entity=[], door_name="Garážová brána")
     sim.set_state(DOOR, "on", T0 - 10)
     closed = sim.fire(DOOR, "on", "off", at=T0)
-    assert messages(closed) == ["Garážová brána bola zatvorená."]
+    assert messages(closed) == ["Garážová brána: zatvorené."]
     assert closed[0]["delayed"] is None
 
 
@@ -425,11 +445,11 @@ def test_lock_state_combinations():
     ]
     for door, lock, expected in cases:
         sim = MonitorSim()
-        sim.set_state(DOOR, door, T0)
-        sim.set_state(LOCK, lock, T0)
         trigger_id = "door_open" if door == "on" else "lock_locked" if lock == "locked" else "lock_unlocked"
         if door == "on" and lock == "locked":
             trigger_id = "door_open"
+        sim.set_state(DOOR, door, T0)
+        sim.set_state(LOCK, lock, T0 - 400 if trigger_id == "door_open" else T0)
         result = sim.execute(
             Trigger(trigger_id, DOOR if trigger_id.startswith("door") else LOCK, TriggerState(DOOR, "off", T0), TriggerState(DOOR, door, T0))
         )
@@ -462,11 +482,10 @@ def test_unlock_then_open_is_grouped():
         current.set_state(DOOR, "on", T0 + 3)
 
     unlock = sim.fire(LOCK, "locked", "unlocked", at=T0, during_delay=during_delay)
-    assert messages(unlock) == []
+    assert messages(unlock) == ["Záhradná brána: otvorené a odomknuté."]
     assert unlock[0]["delayed"] == 10
-    sim.now_ts = T0 + 3
-    opened = sim.fire(DOOR, "off", "on", at=T0 + 3)
-    assert messages(opened) == ["Záhradná brána: otvorené a odomknuté."]
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 3, T0 + 13)
+    assert opened["sent"] == []
 
 
 def test_close_then_lock_is_grouped():
@@ -554,6 +573,8 @@ def test_ignored_lock_states_and_attribute_changes():
         assert sim.match_triggers(LOCK, state, "locked") == (["lock_locked"] if state != "unknown" else [])
     assert sim.match_triggers(LOCK, "unavailable", "unlocked") == ["lock_restored"]
     assert sim.match_triggers(LOCK, "unknown", "unlocked") == []
+    assert sim.match_triggers(LOCK, "open", "unlocked") == []
+    assert sim.match_triggers(LOCK, "opening", "unlocked") == []
     sim.set_state(LOCK, "locked", T0 - 10, {"battery": 40})
     assert sim.match_triggers(LOCK, "locked", "locked") == []
 
@@ -587,7 +608,7 @@ def test_jam_during_grouping_is_not_lost_or_repeated():
 
 def test_mismatch_open_and_locked_is_priority():
     sim = MonitorSim()
-    sim.set_state(LOCK, "locked", T0 - 10)
+    sim.set_state(LOCK, "locked", T0 - 30)
     opened = sim.fire(DOOR, "off", "on", at=T0)
     assert messages(opened) == ["Záhradná brána: otvorené, ale zámok je zamknutý."]
 
@@ -658,14 +679,11 @@ def test_rapid_related_events_keep_only_resulting_notification():
 
     def during_delay(current: MonitorSim):
         current.set_state(DOOR, "on", T0 + 1)
-        current.set_state(LOCK, "unlocked", T0 + 1)
 
     first = sim.fire(LOCK, "locked", "unlocked", at=T0, during_delay=during_delay)
-    second = sim.execute(
-        Trigger("door_open", DOOR, TriggerState(DOOR, "off", T0 + 1), TriggerState(DOOR, "on", T0 + 1))
-    )
-    assert messages(first) == []
-    assert second["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    second = sim.decision_run("door_open", DOOR, "off", "on", T0 + 1, T0 + 11)
+    assert messages(first) == ["Záhradná brána: otvorené a odomknuté."]
+    assert second["sent"] == []
 
 
 def test_notification_services_are_normalized_and_one_failure_does_not_stop_others():
@@ -686,7 +704,7 @@ def test_empty_optional_lock_triggers_are_valid_and_inert():
     assert sim.resolve_entities("lock_entity") == []
     assert sim.match_triggers(LOCK, "locked", "unlocked") == []
     opened = sim.fire(DOOR, "off", "on", at=T0)
-    assert messages(opened) == ["Záhradná brána bola otvorená."]
+    assert messages(opened) == ["Záhradná brána: otvorené."]
 
 
 def test_group_window_can_be_disabled():
@@ -694,6 +712,163 @@ def test_group_window_can_be_disabled():
     unlocked = sim.fire(LOCK, "locked", "unlocked", at=T0)
     assert unlocked[0]["delayed"] is None
     assert messages(unlocked) == ["Záhradná brána: zatvorené, ale odomknuté."]
+
+
+def test_b01_unlock_open_close_keeps_initial_notification():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "unlocked", T0)
+    sim.set_state(DOOR, "on", T0 + 8)
+    unlock = sim.decision_run("lock_unlocked", LOCK, "locked", "unlocked", T0, T0 + 10)
+    sim.set_state(DOOR, "off", T0 + 16)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 8, T0 + 18)
+    closed = sim.decision_run("door_close", DOOR, "on", "off", T0 + 16, T0 + 26)
+    assert unlock["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    assert opened["sent"] == []
+    assert closed["sent"] == []
+    assert [item["message"] for item in sim.sent] == ["Záhradná brána: otvorené a odomknuté."]
+
+
+def test_b01_suppressed_door_event_does_not_cancel_unlock():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "unlocked", T0)
+    sim.set_state(DOOR, "off", T0 + 16)
+    unlock = sim.decision_run("lock_unlocked", LOCK, "locked", "unlocked", T0, T0 + 10)
+    closed = sim.decision_run("door_close", DOOR, "on", "off", T0 + 16, T0 + 26)
+    assert unlock["sent"][0]["message"] == "Záhradná brána: zatvorené, ale odomknuté."
+    assert closed["sent"] == []
+
+
+def test_b02_ignored_lock_open_does_not_cancel_door_notification():
+    sim = MonitorSim()
+    sim.set_state(DOOR, "on", T0)
+    sim.set_state(LOCK, "open", T0 + 4)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
+    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené."
+    assert "zamknut" not in opened["sent"][0]["message"]
+    assert "odomknut" not in opened["sent"][0]["message"]
+
+
+def test_b02_short_unavailability_does_not_cancel_door_notification():
+    sim = MonitorSim()
+    sim.set_state(DOOR, "on", T0)
+    sim.set_state(LOCK, "unavailable", T0 + 3)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
+    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené."
+
+    sim = MonitorSim()
+    sim.set_state(LOCK, "locked", T0 - 30)
+    sim.set_state(DOOR, "on", T0)
+    sim.set_state(LOCK, "unavailable", T0 + 2)
+    sim.set_state(LOCK, "locked", T0 + 6)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
+    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené, ale zámok je zamknutý."
+
+
+def test_b02_recovered_short_unavailability_does_not_cancel_door_event():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "locked", T0 - 40)
+
+    def during_delay(current: MonitorSim):
+        current.set_state(LOCK, "unavailable", T0 + 2)
+        current.set_state(LOCK, "locked", T0 + 6)
+
+    opened = sim.fire(DOOR, "off", "on", at=T0, during_delay=during_delay)
+    assert messages(opened) == ["Záhradná brána: otvorené, ale zámok je zamknutý."]
+
+
+def test_b02_later_suppressed_door_event_does_not_replace_earlier_one():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "unlocked", T0 - 400)
+    sim.set_state(DOOR, "on", T0)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
+    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+
+    sim = MonitorSim()
+    sim.set_state(LOCK, "unlocked", T0)
+    sim.set_state(DOOR, "off", T0 + 20)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 12, T0 + 22)
+    assert opened["sent"] == []
+
+
+def test_b03_return_from_open_is_not_a_new_unlock():
+    sim = MonitorSim()
+    assert sim.match_triggers(LOCK, "open", "unlocked") == []
+    assert sim.match_triggers(LOCK, "opening", "unlocked") == []
+    assert sim.match_triggers(LOCK, "unlocking", "unlocked") == ["lock_unlocked"]
+    assert "last_changed" in load_blueprint_text()
+
+
+def test_b04_jammed_lock_does_not_block_door_or_unavailable_notifications():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "jammed", T0)
+    sim.set_state(DOOR, "on", T0 + 5)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0 + 5, T0 + 15)
+    assert opened["sent"][0]["message"] == "Záhradná brána: otvorené."
+    assert "zamknut" not in opened["sent"][0]["message"]
+    assert "odomknut" not in opened["sent"][0]["message"]
+
+    unavailable = sim.execute(
+        Trigger(
+            "door_unavailable",
+            DOOR,
+            TriggerState(DOOR, "on", T0 + 20),
+            TriggerState(DOOR, "unavailable", T0 + 20),
+        )
+    )
+    assert unavailable["sent"][0]["message"] == "Záhradná brána: senzor dverí je nedostupný."
+
+
+def test_b05_first_registration_without_from_state_is_ignored():
+    sim = MonitorSim()
+    result = sim.execute(
+        Trigger("lock_locked", LOCK, None, TriggerState(LOCK, "locked", T0))
+    )
+    assert result["sent"] == []
+    assert result["stopped"]
+
+
+def test_b05_second_lock_does_not_notify_about_the_first():
+    sim = MonitorSim(lock_entity=LOCK)
+    sim.set_state("lock.other", "unlocked", T0)
+    result = sim.execute(
+        Trigger(
+            "lock_unlocked",
+            "lock.other",
+            TriggerState("lock.other", "locked", T0),
+            TriggerState("lock.other", "unlocked", T0),
+        )
+    )
+    assert result["sent"] == []
+    assert result["stopped"]
+
+
+def test_b05_restore_duration_uses_event_timestamps_not_delayed_now():
+    sim = MonitorSim()
+    sim.set_state(DOOR, "off", T0 + 30)
+    sim.now_ts = T0 + 400
+    restored = sim.execute(
+        Trigger(
+            "door_restored",
+            DOOR,
+            TriggerState(DOOR, "unavailable", T0),
+            TriggerState(DOOR, "off", T0 + 30),
+        )
+    )
+    assert restored["sent"] == []
+    assert restored["stopped"]
+
+
+def test_b05_concurrent_unlock_and_open_are_deterministic():
+    sim = MonitorSim()
+    sim.set_state(LOCK, "unlocked", T0)
+    sim.set_state(DOOR, "on", T0)
+    unlock = sim.decision_run("lock_unlocked", LOCK, "locked", "unlocked", T0, T0 + 10)
+    opened = sim.decision_run("door_open", DOOR, "off", "on", T0, T0 + 10)
+    assert unlock["sent"][0]["message"] == "Záhradná brána: otvorené a odomknuté."
+    assert opened["sent"] == []
+    text = load_blueprint_text()
+    assert "+ 0.01" not in text
+    assert "trigger.to_state.last_changed" in text
 
 
 def test_production_door_blueprints_remain_unchanged():
