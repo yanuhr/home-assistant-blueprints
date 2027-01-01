@@ -352,11 +352,14 @@ def test_blueprint_inputs_defaults_and_architecture():
     assert BLUEPRINT.exists()
 
 
-def test_production_blueprint_unchanged():
+def test_production_matches_approved_dev():
     prod = load_blueprint_text(PROD_BLUEPRINT)
-    assert "stable v6" in prod
-    assert "platform: state" in prod
-    assert 'notification_id: "filter_replace"' in prod
+    dev = load_blueprint_text(BLUEPRINT)
+    assert prod == dev
+    assert "Upozornenie na výmenu filtra V7" in prod
+    assert "became_off" in prod
+    assert PROD_BLUEPRINT.exists()
+    assert BLUEPRINT.exists()
     assert BLUEPRINT.resolve() != PROD_BLUEPRINT.resolve()
 
 

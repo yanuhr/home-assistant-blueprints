@@ -1,12 +1,21 @@
-blueprint:
-  name: Upozornenie na výmenu filtra (fan-name / HA 2026.1) - stable v6 – iOS compact device names
-  description: >
-    Notifikácia keď je replace_filter binary_sensor ON.
-    Denne pošle súhrn všetkých ON senzorov. Pri OFF->ON pošle hneď (ak je immediate zapnuté).
-    Predvolený formát ios_compact (jeden riadok, iOS-safe) s položkami „Miestnosť – Názov zariadenia“.
-    Voliteľný detailed režim. Názov berie primárne z fan entity na tom istom zariadení.
+# Upozornenie na výmenu filtra V7. HA 2024.10.0+.
+# Manuálny výber binary_sensor entít. Bez helperov a pollingu.
 
+blueprint:
+  name: Upozornenie na výmenu filtra V7
+  description: >
+    Denne pošle súhrn všetkých filtrov, ktoré hlásia potrebu výmeny.
+    Pri prechode konkrétneho senzora z off na on môže poslať okamžitú
+    notifikáciu iba o tomto filtri.
+
+    Predvolený formát ios_compact je jeden riadok. Voliteľný detailed režim
+    je viacriadkový. Názov čističky berie primárne z fan entity na tom istom
+    zariadení.
+
+    Bez pomocných entít, histórie a automatického vyhľadávania senzorov.
   domain: automation
+  homeassistant:
+    min_version: 2024.10.0
 
   input:
     filter_sensors:
@@ -89,19 +98,21 @@ blueprint:
       selector:
         boolean: {}
 
-trigger:
-  - platform: state
+triggers:
+  - trigger: state
     entity_id: !input filter_sensors
     from: "off"
     to: "on"
     id: became_on
 
-  - platform: time
+  - trigger: state
+    entity_id: !input filter_sensors
+    to: "off"
+    id: became_off
+
+  - trigger: time
     at: !input notification_time
     id: daily
-
-mode: queued
-max: 10
 
 variables:
   sensors: !input filter_sensors
@@ -114,150 +125,252 @@ variables:
   max_items: !input max_list_items
   debug: !input debug
 
-action:
+mode: queued
+max: 10
+
+actions:
   - variables:
       run_id: >-
-        {% if trigger is defined and trigger.id is defined %}{{ trigger.id }}{% else %}manual{% endif %}
+        {%- if trigger is defined and trigger.id | default('', true) | string | trim -%}
+          {{- trigger.id | string | trim -}}
+        {%- else -%}
+          manual
+        {%- endif -%}
+
+      trigger_entity: >-
+        {%- if trigger is defined and trigger.entity_id | default('', true) | string | trim -%}
+          {{- trigger.entity_id | string | trim -}}
+        {%- endif -%}
 
       notify_services_filtered: >-
-        {% set services = notify_services | default([]) -%}
-        {{ services | map('string') | map('trim') | reject('equalto','') | unique | list }}
+        {%- set list = [notify_services] if (notify_services is string) else (notify_services if (notify_services is iterable) else []) -%}
+        {{- list | map('string') | map('trim') | reject('equalto', '') | unique | list -}}
 
-      # VŽDY vypočítaj ON senzory zo zoznamu (žiadne trigger.entity_id)
-      active_ids: >-
-        {{ expand(sensors)
-            | selectattr('state','eq','on')
-            | map(attribute='entity_id')
-            | list }}
+      persistent_notification_id: >-
+        {%- if this is defined and this.entity_id | default('', true) | string | trim -%}
+          {{- 'filter_replace_' ~ (this.entity_id | string | replace('.', '_')) -}}
+        {%- endif -%}
 
-      should_notify: >-
-        {% if run_id in ['daily','manual'] -%}
-          {{ active_ids | length > 0 }}
-        {%- elif run_id == 'became_on' -%}
-          {{ immediate and (active_ids | length > 0) }}
-        {%- else -%}
-          false
-        {%- endif %}
+      debug_notification_id: >-
+        {%- if this is defined and this.entity_id | default('', true) | string | trim -%}
+          {{- 'filter_replace_debug_' ~ (this.entity_id | string | replace('.', '_')) -}}
+        {%- endif -%}
+
+      filter_eval: >-
+        {%- set raw = [sensors] if (sensors is string) else ((sensors | list) if (sensors is iterable) else []) -%}
+        {%- set ids = namespace(list=[]) -%}
+        {%- for eid in raw -%}
+          {%- set ent = eid | string | trim -%}
+          {%- if ent and ent not in ids.list -%}
+            {%- set ids.list = ids.list + [ent] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set ns = namespace(items=[], reliable=true, device_ids=[]) -%}
+        {%- if ids.list | length == 0 -%}
+          {%- set ns.reliable = false -%}
+        {%- endif -%}
+        {%- for ent in ids.list -%}
+          {%- set did = device_id(ent) -%}
+          {%- if did -%}{%- set ns.device_ids = ns.device_ids + [did] -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for ent in ids.list -%}
+          {%- set st = states(ent) | string | trim | lower -%}
+          {%- if st not in ['on', 'off'] -%}
+            {%- set ns.reliable = false -%}
+          {%- elif st == 'on' -%}
+            {%- set did = device_id(ent) -%}
+            {%- set fans = (device_entities(did) if did else []) | map('string') | select('match', '^fan\\.') | list -%}
+            {%- set fan_eid = fans[0] if fans else none -%}
+            {%- set fan_name = (state_attr(fan_eid, 'friendly_name') or '') if fan_eid else '' -%}
+            {%- set user_name = (device_attr(did, 'name_by_user') or '') if did else '' -%}
+            {%- set dev_name = (device_attr(did, 'name') or '') if did else '' -%}
+            {%- set friendly = (state_attr(ent, 'friendly_name') or '') | string | regex_replace('\\s+', ' ') | trim -%}
+            {%- set name_s = (fan_name or user_name or dev_name or friendly or ent) | string | regex_replace('\\s+', ' ') | trim | replace(';', ',') | replace('\n', ' ') -%}
+            {%- set ar_raw = (area_name(fan_eid) if fan_eid else none) or area_name(ent) or (area_name(did) if did else none) -%}
+            {%- set ar_s = (ar_raw | string | regex_replace('\\s+', ' ') | trim | replace(';', ',')) if ar_raw else '' -%}
+            {%- set ar_s = '' if (ar_s | lower) in ['none', 'unknown', 'unavailable'] else ar_s -%}
+            {%- set name_tok = ' ' ~ ((name_s | lower) | regex_replace('[\\s\\-–—:_/,.;|()]+', ' ') | trim) ~ ' ' -%}
+            {%- set room_tok = ' ' ~ ((ar_s | lower) | regex_replace('[\\s\\-–—:_/,.;|()]+', ' ') | trim) ~ ' ' -%}
+            {%- set label = (ar_s ~ ' – ' ~ name_s) if (ar_s and room_tok not in name_tok) else name_s -%}
+            {%- if did and ((ns.device_ids | select('equalto', did) | list | length) > 1) -%}
+              {%- set short = friendly if friendly and (friendly | lower) != (name_s | lower) else (ent.split('.')[-1] | replace('_', ' ')) -%}
+              {%- if name_s and (short | lower).startswith(name_s | lower) -%}
+                {%- set short = short[name_s | length:] | trim(' -–—:/') -%}
+              {%- endif -%}
+              {%- if short and (short | lower) not in (label | lower) -%}
+                {%- set label = label ~ ' – ' ~ short -%}
+              {%- endif -%}
+            {%- endif -%}
+            {%- set ns.items = ns.items + [{'entity_id': ent, 'label': label}] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set ordered = ns.items | sort(attribute='label') -%}
+        {%- set out = namespace(items=[], seen=[]) -%}
+        {%- for item in ordered -%}
+          {%- set label = item.label ~ (' – ' ~ item.entity_id if item.label in out.seen else '') -%}
+          {%- set out.seen = out.seen + [label] -%}
+          {%- set out.items = out.items + [{'entity_id': item.entity_id, 'label': label}] -%}
+        {%- endfor -%}
+        {{- {'items': out.items, 'reliable': ns.reliable, 'monitored': ids.list | length} -}}
 
       notify_title: >-
-        {%- set total = active_ids | length -%}
+        {%- set items = filter_eval['items'] if filter_eval is mapping else [] -%}
         {%- set base = (title | string | trim) if title else 'Výmena filtra' -%}
-        {%- if total > 1 -%}
-          {{- base ~ ' (' ~ total ~ ')' -}}
-        {%- else -%}
-          {{- base -}}
-        {%- endif %}
+        {{- base ~ ' (' ~ (items | length) ~ ')' if (items | length) > 1 else base -}}
 
-      # ios_compact: jeden riadok, položky „Miestnosť – Zariadenie“, join('; '), trim, bez newline
-      # detailed: voliteľný viacriadkový zoznam
-      message_text: >-
-        {%- set total = active_ids | length -%}
-        {%- set out = namespace(text='', details=[]) -%}
+      summary_message: >-
+        {%- set items = filter_eval['items'] if filter_eval is mapping else [] -%}
+        {%- set labels = items | map(attribute='label') | list -%}
+        {%- set total = labels | length -%}
         {%- set fmt = (message_format | default('ios_compact') | string | trim) -%}
-        {%- set limit = max_message_length | int -%}
-        {%- for eid in active_ids -%}
-          {%- set did = device_id(eid) -%}
-          {%- set ents = device_entities(did) if did else [] -%}
-          {%- set fans = ents | map('string') | select('match', '^fan\\.') | list -%}
-          {%- set fan_eid = fans[0] if (fans | length > 0) else none -%}
-          {%- set name = state_attr(fan_eid, 'friendly_name') if fan_eid else none -%}
-          {%- set name = name or (device_attr(did, 'name') if did else none) -%}
-          {%- set name = name or state_attr(eid, 'friendly_name') or eid -%}
-          {%- set ar = area_name(fan_eid) if fan_eid else area_name(eid) -%}
-          {%- set ar = ar if ar and (ar | string | trim) not in ['', 'None', 'unknown', 'unavailable'] else none -%}
-          {%- set detail = (((ar ~ ' – ') if ar else '') ~ name) | string | trim -%}
-          {%- set out.details = out.details + [detail] -%}
-        {%- endfor -%}
+        {%- set limit = [max_message_length | int(140), 40] | max -%}
+        {%- set cap = [max_items | int(10), 1] | max -%}
+        {%- set pool = labels[0:cap] -%}
         {%- if total <= 0 -%}
-          {%- set out.text = '' -%}
+          {{- '' -}}
         {%- elif fmt == 'detailed' -%}
           {%- if total == 1 -%}
-            {%- set out.text = out.details[0] ~ ': Vymeň filter.' -%}
+            {{- pool[0] ~ ': Vymeň filter.' -}}
           {%- else -%}
-            {%- set lines = namespace(rows=['Vymeň filter v týchto čističkách:']) -%}
-            {%- set shown = out.details[0:max_items] -%}
-            {%- for d in shown -%}
-              {%- set lines.rows = lines.rows + ['• ' ~ d] -%}
+            {%- set rows = namespace(list=['Vymeň filter v týchto čističkách:']) -%}
+            {%- for label in pool -%}
+              {%- set rows.list = rows.list + ['• ' ~ label] -%}
             {%- endfor -%}
-            {%- if total > (shown | length) -%}
-              {%- set lines.rows = lines.rows + ['• … a ďalších ' ~ ((total - (shown | length)) | string)] -%}
+            {%- if total > (pool | length) -%}
+              {%- set rows.list = rows.list + ['• … a ďalších ' ~ (total - (pool | length))] -%}
             {%- endif -%}
-            {%- set out.text = lines.rows | join('\n') -%}
+            {{- rows.list | join('\n') -}}
           {%- endif -%}
+        {%- elif total == 1 -%}
+          {%- set prefix = 'Výmena filtra: ' -%}
+          {%- set body = pool[0] -%}
+          {%- if (prefix ~ body) | length > limit -%}
+            {%- set budget = [limit - (prefix | length), 1] | max -%}
+            {%- set body = ((body[:[budget - 1, 0] | max] | trim) ~ '…') if budget > 1 else body[:budget] -%}
+          {%- endif -%}
+          {{- prefix ~ body -}}
         {%- else -%}
-          {%- if total == 1 -%}
-            {%- set out.text = 'Výmena filtra: ' ~ out.details[0] -%}
-          {%- else -%}
-            {%- set prefix = 'Vymeň filtre (' ~ total ~ '): ' -%}
-            {%- set pool = out.details[0:max_items] -%}
-            {%- set fit = namespace(parts=[], stop=false) -%}
-            {%- for item in pool -%}
-              {%- if not fit.stop -%}
-                {%- set trial_parts = fit.parts + [item] -%}
-                {%- set remaining = total - (trial_parts | length) -%}
-                {%- set body = trial_parts | join('; ') -%}
-                {%- set trial = prefix ~ body ~ ((' +' ~ remaining ~ ' ďalších') if remaining > 0 else '') -%}
-                {%- if (trial | length) <= limit -%}
-                  {%- set fit.parts = trial_parts -%}
-                {%- elif (fit.parts | length) == 0 -%}
-                  {%- set fit.parts = [item] -%}
-                  {%- set fit.stop = true -%}
-                {%- else -%}
-                  {%- set fit.stop = true -%}
-                {%- endif -%}
+          {%- set prefix = 'Vymeň filtre (' ~ total ~ '): ' -%}
+          {%- set fit = namespace(parts=[], stop=false) -%}
+          {%- for label in pool -%}
+            {%- if not fit.stop -%}
+              {%- set trial_parts = fit.parts + [label] -%}
+              {%- set remaining = total - (trial_parts | length) -%}
+              {%- set trial = prefix ~ (trial_parts | join('; ')) ~ ((' +' ~ remaining ~ ' ďalších') if remaining > 0 else '') -%}
+              {%- if (trial | length) <= limit -%}
+                {%- set fit.parts = trial_parts -%}
+              {%- elif (fit.parts | length) == 0 -%}
+                {%- set suffix = ' +' ~ (total - 1) ~ ' ďalších' -%}
+                {%- set budget = [limit - (prefix | length) - (suffix | length), 1] | max -%}
+                {%- set cut = ((label[:[budget - 1, 0] | max] | trim) ~ '…') if budget > 1 else label[:budget] -%}
+                {%- set fit.parts = [cut] -%}
+                {%- set fit.stop = true -%}
+              {%- else -%}
+                {%- set fit.stop = true -%}
               {%- endif -%}
-            {%- endfor -%}
-            {%- set remaining = total - (fit.parts | length) -%}
-            {%- set body = fit.parts | join('; ') -%}
-            {%- set out.text = prefix ~ body ~ ((' +' ~ remaining ~ ' ďalších') if remaining > 0 else '') -%}
-          {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set remaining = total - (fit.parts | length) -%}
+          {{- prefix ~ (fit.parts | join('; ')) ~ ((' +' ~ remaining ~ ' ďalších') if remaining > 0 else '') -}}
         {%- endif -%}
-        {{- out.text | replace('\r', '') | trim -}}
+
+      immediate_message: >-
+        {%- set items = filter_eval['items'] if filter_eval is mapping else [] -%}
+        {%- set found = namespace(label='') -%}
+        {%- for item in items -%}
+          {%- if item.entity_id == trigger_entity -%}{%- set found.label = item.label -%}{%- endif -%}
+        {%- endfor -%}
+        {%- set fmt = (message_format | default('ios_compact') | string | trim) -%}
+        {%- set limit = [max_message_length | int(140), 40] | max -%}
+        {%- if not found.label -%}
+          {{- '' -}}
+        {%- elif fmt == 'detailed' -%}
+          {{- found.label ~ ': Vymeň filter.' -}}
+        {%- else -%}
+          {%- set prefix = 'Výmena filtra: ' -%}
+          {%- set body = found.label -%}
+          {%- if (prefix ~ body) | length > limit -%}
+            {%- set budget = [limit - (prefix | length), 1] | max -%}
+            {%- set body = ((body[:[budget - 1, 0] | max] | trim) ~ '…') if budget > 1 else body[:budget] -%}
+          {%- endif -%}
+          {{- prefix ~ body -}}
+        {%- endif -%}
+
+      mobile_title: >-
+        {%- if run_id == 'became_on' -%}
+          {{- (title | string | trim) if title else 'Výmena filtra' -}}
+        {%- else -%}
+          {{- notify_title -}}
+        {%- endif -%}
+
+      mobile_message: >-
+        {{- immediate_message if run_id == 'became_on' else summary_message -}}
 
   - if:
       - condition: template
-        value_template: "{{ debug }}"
+        value_template: "{{ (debug | bool(false)) and (debug_notification_id | length > 0) }}"
     then:
-      - service: persistent_notification.create
+      - continue_on_error: true
+        action: persistent_notification.create
         data:
-          notification_id: "filter_replace_debug"
+          notification_id: "{{ debug_notification_id }}"
           title: "Filter debug"
-          message: >-
-            run_id={{ run_id }}
-            should_notify={{ should_notify }}
-            message_format={{ message_format }}
-            notify_title={{ notify_title }}
-            msg_len={{ message_text | length }}
-            msg_newlines={{ message_text.split('\n') | length - 1 }}
-            msg_starts_with_ws={{ message_text[:1] in [' ', '\n', '\t', '\r'] }}
-            msg_first100={{ message_text[:100] }}
-            active_ids={{ active_ids }}
-            notify_services_filtered={{ notify_services_filtered }}
+          message: "run_id={{ run_id }} title={{ notify_title }} summary={{ summary_message }} nid={{ persistent_notification_id }}"
 
   - choose:
       - conditions:
           - condition: template
-            value_template: "{{ should_notify and (message_text | length > 0) }}"
+            value_template: >-
+              {{ (notify_services_filtered | length > 0) and (
+                   (run_id in ['daily', 'manual'] and (summary_message | length > 0))
+                   or (run_id == 'became_on' and (immediate | bool(false)) and (immediate_message | length > 0))
+                 ) }}
         sequence:
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: "{{ notify_services_filtered | length > 0 }}"
-                sequence:
-                  - repeat:
-                      for_each: "{{ notify_services_filtered }}"
-                      sequence:
-                        - service: "{{ repeat.item }}"
-                          data:
-                            title: "{{ notify_title }}"
-                            message: "{{ message_text }}"
-            default:
-              - if:
-                  - condition: template
-                    value_template: "{{ use_persistent }}"
-                then:
-                  - service: persistent_notification.create
-                    data:
-                      notification_id: "filter_replace"
-                      title: "{{ notify_title }}"
-                      message: "{{ message_text }}"
+          - repeat:
+              for_each: "{{ notify_services_filtered }}"
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: "{{ run_id != 'became_on' or states(trigger_entity) == 'on' }}"
+                  then:
+                    - continue_on_error: true
+                      action: "{{ repeat.item }}"
+                      data:
+                        title: "{{ mobile_title }}"
+                        message: "{{ mobile_message }}"
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ (notify_services_filtered | length == 0)
+                 and (use_persistent | bool(false))
+                 and (persistent_notification_id | length > 0)
+                 and (summary_message | length > 0)
+                 and (
+                   (run_id in ['daily', 'manual'])
+                   or (run_id == 'became_on' and (immediate | bool(false)) and states(trigger_entity) == 'on')
+                 ) }}
+        sequence:
+          - continue_on_error: true
+            action: persistent_notification.create
+            data:
+              notification_id: "{{ persistent_notification_id }}"
+              title: "{{ notify_title }}"
+              message: "{{ summary_message }}"
+
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: >-
+              {%- set items = filter_eval['items'] if filter_eval is mapping else [] -%}
+              {%- set reliable = filter_eval['reliable'] if filter_eval is mapping else false -%}
+              {%- set monitored = filter_eval['monitored'] if filter_eval is mapping else 0 -%}
+              {{ (persistent_notification_id | length > 0) and (
+                   ((monitored | int(0) > 0) and (reliable | bool(false)) and ((items | length) == 0))
+                   or (notify_services_filtered | length > 0)
+                   or (not (use_persistent | bool(false)))
+                 ) }}
+        sequence:
+          - continue_on_error: true
+            action: persistent_notification.dismiss
+            data:
+              notification_id: "{{ persistent_notification_id }}"

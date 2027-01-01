@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1** a **Automatické riadenie odvlhčovača V1.1.0**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1**, **Automatické riadenie odvlhčovača V1.1.0** a **Upozornenie na výmenu filtra V7.1.0**.
 
 ## Princíp projektu
 
@@ -76,6 +76,23 @@ Priamy odkaz na import:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/humidity_dehumidifier.yaml
 ```
 
+#### Upozornenie na výmenu filtra
+
+- **Názov:** Upozornenie na výmenu filtra V7
+- **Účel:** Sleduje vybrané senzory filtrov čističiek. Denne pošle súhrn všetkých filtrov, ktoré hlásia potrebu výmeny. Okamžitá notifikácia obsahuje iba filter, ktorého senzor prešiel z `off` na `on`.
+- **Verzia:** 7.1.0
+- **Minimálna verzia Home Assistant:** 2024.10.0
+- **Produkčný blueprint:** [`blueprints/automation/yanuhr/replace_filter_air_purifier.yaml`](blueprints/automation/yanuhr/replace_filter_air_purifier.yaml)
+- **Dokumentácia:** [`docs/replace_filter_air_purifier.md`](docs/replace_filter_air_purifier.md)
+
+[![Import blueprintu výmeny filtra do Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fyanuhr%2Fhome-assistant-blueprints%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fyanuhr%2Freplace_filter_air_purifier.yaml)
+
+Priamy odkaz na import:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/replace_filter_air_purifier.yaml
+```
+
 ### Ďalšie produkčné blueprinty
 
 Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba názov, stručný účel podľa produkčného YAML a odkaz na súbor.
@@ -90,7 +107,6 @@ Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba n
 | Monitorovanie dverí | Notifikácie pri otvorení alebo zatvorení dverí. | [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml) |
 | Monitorovanie okien | Notifikácie pri otvorení alebo zatvorení okien. | [`open_close_windows.yaml`](blueprints/automation/yanuhr/open_close_windows.yaml) |
 | Autonómne osvetlenie (FP2 + PIR) | Osvetlenie miestnosti podľa kombinácie senzorov prítomnosti FP2 a PIR. | [`presence-based_light_control.yaml`](blueprints/automation/yanuhr/presence-based_light_control.yaml) |
-| Upozornenie na výmenu filtra (fan-name / HA 2026.1) - stable v6 – iOS compact device names | Notifikácie, keď senzor výmeny filtra hlási potrebu výmeny. | [`replace_filter_air_purifier.yaml`](blueprints/automation/yanuhr/replace_filter_air_purifier.yaml) |
 | Upozornenie na zadymenie | Notifikácie pri detekcii dymu a jeho zániku, voliteľne s alarmovou akciou. | [`smoke_detectors.yaml`](blueprints/automation/yanuhr/smoke_detectors.yaml) |
 | Test iOS notifikácií (filter / static A-B-C) | Testovacie odoslanie troch statických notifikácií na overenie zobrazenia na iPhone. | [`test_ios_filter_notifications.yaml`](blueprints/automation/yanuhr/test_ios_filter_notifications.yaml) |
 | Testovanie hlásení detektorov dymu | Testovacia simulácia hlásenia zadymenia bez aktivácie reálnych senzorov. | [`test_smoke_notification.yaml`](blueprints/automation/yanuhr/test_smoke_notification.yaml) |
@@ -122,6 +138,12 @@ Pre Automatické riadenie odvlhčovača použite:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/humidity_dehumidifier.yaml
 ```
 
+Pre Upozornenie na výmenu filtra použite:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/replace_filter_air_purifier.yaml
+```
+
 Home Assistant si zapamätá URL, z ktorej bol blueprint importovaný. Pri ďalšej aktualizácii preto znova importujte ten istý produkčný odkaz.
 
 ## Verzovanie
@@ -140,6 +162,7 @@ Aktuálne vydania zrevidovaných blueprintov:
 adaptive-shading-v3.2.1
 battery-monitor-v6.1.0
 humidity-dehumidifier-v1.1.0
+replace-filter-air-purifier-v7.1.0
 ```
 
 Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
