@@ -236,11 +236,14 @@ def test_blueprint_inputs_defaults_and_architecture():
     assert BLUEPRINT.exists()
 
 
-def test_production_blueprint_unchanged():
+def test_production_matches_approved_dev():
     prod = load_blueprint_text(PROD_BLUEPRINT)
-    assert "numeric_state" in prod
-    assert "mode: single" in prod
+    dev = load_blueprint_text(BLUEPRINT)
+    assert prod == dev
+    assert "humidity_changed" in prod
+    assert "mode: queued" in prod
     assert PROD_BLUEPRINT.exists()
+    assert BLUEPRINT.exists()
     assert BLUEPRINT.resolve() != PROD_BLUEPRINT.resolve()
 
 

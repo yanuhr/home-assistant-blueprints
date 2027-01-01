@@ -2,7 +2,7 @@
 
 Tento repozitár obsahuje natívne blueprinty automatizácií pre [Home Assistant](https://www.home-assistant.io/). Cieľom je zdieľať opakovane použiteľné automatizácie, ktoré si v Home Assistant vyplníte vlastnými entitami a nastaveniami.
 
-Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1** a **Battery Monitor V6.1**.
+Aktuálne schválené a zdokumentované produkčné verzie sú **Adaptívne tienenie V3.2.1**, **Battery Monitor V6.1** a **Automatické riadenie odvlhčovača V1.1.0**.
 
 ## Princíp projektu
 
@@ -59,6 +59,23 @@ Priamy odkaz na import:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/battery_life.yaml
 ```
 
+#### Automatické riadenie odvlhčovača
+
+- **Názov:** Automatické riadenie odvlhčovača s hysteréziou
+- **Účel:** Zapína a vypína jeden odvlhčovač podľa senzora relatívnej vlhkosti. Horná hranica zariadenie zapne, dolná ho vypne. Medzi prahmi ostane aktuálny stav. Počas behu sa rešpektuje ručné ovládanie. Po reštarte sa stav vyhodnotí znova podľa aktuálnej vlhkosti.
+- **Verzia:** 1.1.0
+- **Minimálna verzia Home Assistant:** 2024.10.0
+- **Produkčný blueprint:** [`blueprints/automation/yanuhr/humidity_dehumidifier.yaml`](blueprints/automation/yanuhr/humidity_dehumidifier.yaml)
+- **Dokumentácia:** [`docs/humidity_dehumidifier.md`](docs/humidity_dehumidifier.md)
+
+[![Import blueprintu odvlhčovača do Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fyanuhr%2Fhome-assistant-blueprints%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fyanuhr%2Fhumidity_dehumidifier.yaml)
+
+Priamy odkaz na import:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/humidity_dehumidifier.yaml
+```
+
 ### Ďalšie produkčné blueprinty
 
 Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba názov, stručný účel podľa produkčného YAML a odkaz na súbor.
@@ -69,7 +86,6 @@ Tieto blueprinty ešte neprešli novým kolom revízie. Pri nich uvádzame iba n
 | Kontextové vyhodnocovanie vchodových dverí (V1) | Klasifikácia jedného cyklu vchodových dverí a voliteľné notifikácie podľa typu udalosti. | [`door_context.yaml`](blueprints/automation/yanuhr/door_context.yaml) |
 | Monitorovanie stavu smart zámkov | Notifikácie pri zmene stavu zámkov, vrátane odomknutia, zamknutia a zaseknutia. | [`door_locks.yaml`](blueprints/automation/yanuhr/door_locks.yaml) |
 | Frigate – mobilné notifikácie (eventy) | Mobilné notifikácie pri udalostiach z Frigate podľa kamery, štítku, zóny a závažnosti. | [`frigate_notifications.yaml`](blueprints/automation/yanuhr/frigate_notifications.yaml) |
-| Automatické riadenie odvlhčovača s hysteréziou | Zapínanie a vypínanie odvlhčovača podľa senzora vlhkosti s dvoma prahmi. | [`humidity_dehumidifier.yaml`](blueprints/automation/yanuhr/humidity_dehumidifier.yaml) |
 | Ovládanie zámkov hlasom (priamy príkaz) | Ovládanie zámkov presnými hlasovými príkazmi a následná notifikácia. | [`lock_control_tts.yaml`](blueprints/automation/yanuhr/lock_control_tts.yaml) |
 | Monitorovanie dverí | Notifikácie pri otvorení alebo zatvorení dverí. | [`open_close_doors.yaml`](blueprints/automation/yanuhr/open_close_doors.yaml) |
 | Monitorovanie okien | Notifikácie pri otvorení alebo zatvorení okien. | [`open_close_windows.yaml`](blueprints/automation/yanuhr/open_close_windows.yaml) |
@@ -100,6 +116,12 @@ Pre Battery Monitor použite:
 https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/battery_life.yaml
 ```
 
+Pre Automatické riadenie odvlhčovača použite:
+
+```text
+https://github.com/yanuhr/home-assistant-blueprints/blob/main/blueprints/automation/yanuhr/humidity_dehumidifier.yaml
+```
+
 Home Assistant si zapamätá URL, z ktorej bol blueprint importovaný. Pri ďalšej aktualizácii preto znova importujte ten istý produkčný odkaz.
 
 ## Verzovanie
@@ -117,6 +139,7 @@ Aktuálne vydania zrevidovaných blueprintov:
 ```text
 adaptive-shading-v3.2.1
 battery-monitor-v6.1.0
+humidity-dehumidifier-v1.1.0
 ```
 
 Ostatné blueprinty dostanú vlastný tag až po individuálnej revízii.
