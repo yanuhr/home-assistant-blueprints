@@ -1,4 +1,4 @@
-"""Practical offline validation for adaptive shading V3.
+"""Practical offline validation for adaptive shading V3.1.
 
 These tests evaluate the real blueprint Jinja templates.
 Live Home Assistant runtime is not executed.
@@ -129,8 +129,9 @@ def test_daytime_window_close_does_not_close_cover():
 
 def test_evening_brightening_before_night_can_open():
     ctl = make_ctl()
-    ctl.set_state("cover.obyvacka", "closed")
-    ctl.set_state("cover.spalna", "closed")
+    ctl.set_lux(400)
+    ctl.advance(15 * 60)
+    assert ctl.states("cover.obyvacka") == "closed"
     enter_evening(ctl, lux=1500)
     assert ctl.vars["op_mode"] == "ADAPTIVE"
     ctl.advance(15 * 60)
@@ -334,6 +335,120 @@ def test_jinja_native_types_survive_repeated_scans():
     assert isinstance(first["pending"], list)
     assert isinstance(second["pending"], list)
     assert second["commands"] == []
+
+
+def test_two_evening_cycles_without_restart():
+    ctl = make_ctl()
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    enter_evening(ctl, lux=100)
+    ctl.advance(20 * 60)
+    assert [n["phase"] for n in ctl.notifications] == ["pre", "final"]
+    ctl.ts = datetime(2026, 6, 2, 7, 30, 0).timestamp()
+    ctl.set_lux(1200)
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+    ctl.set_state("cover.obyvacka", "closed")
+    ctl.set_state("cover.spalna", "closed")
+    ctl.step()
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert ctl.vars["pre_sent"] is False
+    ctl.advance(15 * 60)
+    ctl.notifications.clear()
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    ctl.ts = datetime(2026, 6, 2, 16, 5, 0).timestamp()
+    ctl.set_lux(100)
+    ctl.step()
+    ctl.advance(20 * 60)
+    assert [n["phase"] for n in ctl.notifications] == ["pre", "final"]
+
+
+def test_window_opens_when_evening_dark_confirms():
+    ctl = make_ctl()
+    enter_evening(ctl, lux=100)
+    ctl.advance(14 * 60)
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert closes(ctl) == []
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    ctl.advance(2 * 60)
+    assert ctl.vars["op_mode"] == "NIGHT"
+    assert ctl.states("cover.obyvacka") == "open"
+    assert ctl.states("cover.spalna") == "closed"
+    assert "cover.obyvacka" in ctl.vars["pending"]
+
+
+def test_restart_dark_then_bright_then_evening_dark_closes():
+    ctl = JinjaController(ROOMS)
+    ctl.ts = datetime(2026, 6, 1, 16, 10, 0).timestamp()
+    ctl.set_lux(80)
+    ctl.set_state("cover.obyvacka", "open")
+    ctl.set_state("cover.spalna", "open")
+    ctl.boot()
+    ctl.step()
+    ctl.set_lux(1500)
+    ctl.advance(15 * 60)
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert ctl.vars["skip_restart_close"] is False
+    ctl.set_lux(80)
+    ctl.advance(15 * 60)
+    assert ctl.vars["op_mode"] == "NIGHT"
+    assert ctl.states("cover.obyvacka") == "closed"
+    assert ctl.states("cover.spalna") == "closed"
+
+
+def test_start_with_temporarily_unavailable_sun():
+    ctl = JinjaController(ROOMS)
+    ctl.ts = datetime(2026, 6, 1, 17, 0, 0).timestamp()
+    ctl.sun_available = False
+    ctl.set_lux(1200)
+    ctl.boot()
+    ctl.step()
+    assert ctl.vars["boot_pending"] is True
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert closes(ctl) == []
+    ctl.sun_available = True
+    ctl.step()
+    assert ctl.vars["boot_pending"] is False
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert closes(ctl) == []
+
+
+def test_manual_open_before_final_notification_is_not_listed_as_blocked():
+    ctl = make_ctl()
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    enter_evening(ctl, lux=100)
+    ctl.advance(16 * 60)
+    assert ctl.vars["op_mode"] == "NIGHT"
+    ctl.set_state("cover.spalna", "open")
+    ctl.advance(6 * 60)
+    finals = [n for n in ctl.notifications if n["phase"] == "final"]
+    assert len(finals) == 1
+    assert finals[0]["windows"] == ["Obývčka"]
+    assert "Spálňa" not in finals[0]["windows"]
+
+
+def test_entering_evening_window_without_phase_change_does_not_open():
+    ctl = make_ctl()
+    ctl.set_state("cover.obyvacka", "closed")
+    ctl.set_state("cover.spalna", "closed")
+    enter_evening(ctl, lux=1500)
+    ctl.advance(20 * 60)
+    assert ctl.vars["op_mode"] == "ADAPTIVE"
+    assert opens(ctl) == []
+    assert ctl.states("cover.obyvacka") == "closed"
+
+
+def test_pending_cover_closes_only_once():
+    ctl = make_ctl()
+    ctl.set_state("binary_sensor.okno_obyvacka", "on")
+    enter_evening(ctl, lux=100)
+    ctl.advance(16 * 60)
+    ctl.set_state("binary_sensor.okno_obyvacka", "off")
+    ctl.advance(35)
+    first = [c for c in closes(ctl) if c["cover"] == "cover.obyvacka"]
+    assert len(first) == 1
+    ctl.advance(40)
+    second = [c for c in closes(ctl) if c["cover"] == "cover.obyvacka"]
+    assert len(second) == 1
+    assert "cover.obyvacka" not in ctl.vars["pending"]
 
 
 def test_jinja_boot_templates():

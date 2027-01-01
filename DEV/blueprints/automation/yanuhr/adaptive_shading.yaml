@@ -1,4 +1,4 @@
-# Adaptívne tienenie V3 — viac miestností, zdieľaný lux senzor.
+# Adaptívne tienenie V3.1 — viac miestností, zdieľaný lux senzor.
 # Režimy: ADAPTIVE a NIGHT. Večerné okno je iba odvodený kontext.
 # Stav existuje iba počas behu automatizácie. Žiadne helpery ani externé úložisko.
 # Min HA: 2025.4.0
@@ -262,7 +262,6 @@ actions:
       last_move_at: 0
       last_move_dir: ""
       pending: []
-      pending_sent: []
       pre_sent: false
       fin_sent: false
       pre_sent_at: 0
@@ -270,8 +269,6 @@ actions:
       skip_restart_close: "{{ op_mode == 'NIGHT' }}"
       boot_pending: true
       need_confirm: false
-      evening_seen: false
-      evening_bright_pending: false
 
   - if:
       - condition: template
@@ -281,7 +278,7 @@ actions:
         continue_on_error: true
         data:
           name: Adaptívne tienenie
-          message: "Štart V3, režim={{ op_mode }}"
+          message: "Štart V3.1, režim={{ op_mode }}"
 
   - repeat:
       while:
@@ -300,7 +297,6 @@ actions:
                 last_move_at=last_move_at | float(0),
                 last_move_dir=last_move_dir,
                 pending=pending if pending is iterable and pending is not string else [],
-                pending_sent=pending_sent if pending_sent is iterable and pending_sent is not string else [],
                 pre_sent=pre_sent,
                 fin_sent=fin_sent,
                 pre_sent_at=pre_sent_at | float(0),
@@ -308,8 +304,6 @@ actions:
                 skip_restart_close=skip_restart_close,
                 boot_pending=boot_pending,
                 need_confirm=need_confirm,
-                evening_seen=evening_seen,
-                evening_bright_pending=evening_bright_pending,
                 cycle_id=cycle_id,
                 commands=[],
                 notes=[],
@@ -341,7 +335,6 @@ actions:
                 {% set ns.op_mode = 'ADAPTIVE' %}
                 {% set ns.light_phase = '' %}
                 {% set ns.pending = [] %}
-                {% set ns.pending_sent = [] %}
                 {% set ns.pre_sent = false %}
                 {% set ns.fin_sent = false %}
                 {% set ns.pre_sent_at = 0 %}
@@ -349,8 +342,6 @@ actions:
                 {% set ns.skip_restart_close = false %}
                 {% set ns.boot_pending = false %}
                 {% set ns.need_confirm = true %}
-                {% set ns.evening_seen = false %}
-                {% set ns.evening_bright_pending = false %}
                 {% set ns.notes = ns.notes + ['morning_restore'] %}
               {% endif %}
 
@@ -382,15 +373,11 @@ actions:
               {% set cooldown_ok_close = ns.last_move_dir != 'open' or ns.last_move_at <= 0 or (now_ts - ns.last_move_at) >= (cooldown_s | float(1800)) %}
               {% set cooldown_ok_open = ns.last_move_dir != 'close' or ns.last_move_at <= 0 or (now_ts - ns.last_move_at) >= (cooldown_s | float(1800)) %}
 
-              {% if evening_window and not ns.evening_seen and ns.op_mode == 'ADAPTIVE' %}
-                {% set ns.evening_seen = true %}
-                {% set ns.evening_bright_pending = true %}
-              {% endif %}
-
               {% if ns.need_confirm and ns.op_mode == 'ADAPTIVE' and lux_ok %}
                 {% if confirmed_bright and cooldown_ok_open %}
                   {% set ns.light_phase = 'BRIGHT' %}
                   {% set ns.need_confirm = false %}
+                  {% set ns.skip_restart_close = false %}
                   {% set moved = namespace(flag=false) %}
                   {% for room in rooms %}
                     {% set cover = room.cover | default('') %}
@@ -416,7 +403,7 @@ actions:
                 {% endif %}
               {% endif %}
 
-              {% if ns.boot_pending and lux_ok %}
+              {% if ns.boot_pending and lux_ok and next_setting %}
                 {% if evening_window and lux < close_th %}
                   {% set ns.skip_restart_close = true %}
                 {% endif %}
@@ -451,6 +438,7 @@ actions:
               {% set pre_ready = (not need_pre) or ns.pre_sent or (confirmed_dark and not notify_can_precede) or (confirmed_dark and not confirmed_notify and ns.notify_since <= 0) %}
               {% if ns.op_mode == 'ADAPTIVE' and evening_window and confirmed_dark and pre_ready and not ns.notify_pre %}
                 {% set ns.op_mode = 'NIGHT' %}
+                {% set ns.light_phase = 'DARK' %}
                 {% set ns.night_at = now_ts %}
                 {% set ns.notes = ns.notes + ['enter_night'] %}
                 {% for room in rooms %}
@@ -473,34 +461,8 @@ actions:
                 {% set ns.skip_restart_close = false %}
               {% endif %}
 
-              {% if ns.op_mode == 'NIGHT' and ns.night_at > 0 and not ns.fin_sent and not ns.notify_pre and (now_ts - ns.night_at) >= (cover_settle_s | float(60)) and (ns.pre_sent_at <= 0 or now_ts >= ns.pre_sent_at + (notify_gap_s | float(300))) %}
-                {% if win_ns.open | length > 0 and notify_list | length > 0 %}
-                  {% set ns.fin_windows = win_ns.open %}
-                  {% set ns.notify_final = true %}
-                {% endif %}
-                {% set ns.fin_sent = true %}
-              {% endif %}
-
-              {% if ns.op_mode == 'ADAPTIVE' and ns.evening_bright_pending and confirmed_bright and cooldown_ok_open %}
-                {% set ns.light_phase = 'BRIGHT' %}
-                {% set ns.evening_bright_pending = false %}
-                {% set moved = namespace(flag=false) %}
-                {% for room in rooms %}
-                  {% set cover = room.cover | default('') %}
-                  {% set cstate = states(cover) if cover else 'unknown' %}
-                  {% if cover and cstate not in ['open', 'opening', 'unknown', 'unavailable'] %}
-                    {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'open', 'room': room.name | default(cover), 'window_sensor': '', 'require_window_closed': false, 'check_settle': false}] %}
-                    {% set moved.flag = true %}
-                  {% endif %}
-                {% endfor %}
-                {% if moved.flag %}
-                  {% set ns.last_move_at = now_ts %}
-                  {% set ns.last_move_dir = 'open' %}
-                {% endif %}
-              {% endif %}
-
               {% if ns.op_mode == 'ADAPTIVE' and lux_ok and not ns.need_confirm %}
-                {% if confirmed_dark and ns.light_phase != 'DARK' and cooldown_ok_close %}
+                {% if confirmed_dark and ns.light_phase != 'DARK' and cooldown_ok_close and not evening_window %}
                   {% set ns.light_phase = 'DARK' %}
                   {% set moved = namespace(flag=false) %}
                   {% for room in rooms %}
@@ -519,6 +481,7 @@ actions:
                   {% endif %}
                 {% elif confirmed_bright and ns.light_phase != 'BRIGHT' and cooldown_ok_open %}
                   {% set ns.light_phase = 'BRIGHT' %}
+                  {% set ns.skip_restart_close = false %}
                   {% set moved = namespace(flag=false) %}
                   {% for room in rooms %}
                     {% set cover = room.cover | default('') %}
@@ -535,27 +498,36 @@ actions:
                 {% endif %}
               {% endif %}
 
-              {% set pending_ns = namespace(data=[], sent=[]) %}
+              {% set pending_ns = namespace(data=[]) %}
               {% for cover in ns.pending %}
                 {% set room = (rooms | selectattr('cover', 'eq', cover) | list | first) %}
                 {% set sensor = room.window_sensor | default('') if room else '' %}
                 {% set cstate = states(cover) %}
                 {% if cstate == 'closed' %}
                   {% set ns.notes = ns.notes + ['pending_done:' ~ cover] %}
+                {% elif ns.op_mode == 'NIGHT' and sensor and states(sensor) == 'off' and (now_ts - as_timestamp(states[sensor].last_changed)) >= (window_settle_s | float(30)) and cstate not in ['closing', 'unknown', 'unavailable'] %}
+                  {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover) if room else cover, 'window_sensor': sensor, 'require_window_closed': true, 'check_settle': true}] %}
                 {% else %}
                   {% set pending_ns.data = pending_ns.data + [cover] %}
-                  {% if sensor and states(sensor) != 'off' %}
-                    {% set ns.notes = ns.notes + ['pending_wait:' ~ cover] %}
-                  {% elif cover in ns.pending_sent %}
-                    {% set pending_ns.sent = pending_ns.sent + [cover] %}
-                  {% elif ns.op_mode == 'NIGHT' and sensor and states(sensor) == 'off' and (now_ts - as_timestamp(states[sensor].last_changed)) >= (window_settle_s | float(30)) and cstate not in ['closing', 'unknown', 'unavailable'] %}
-                    {% set ns.commands = ns.commands + [{'cover': cover, 'action': 'close', 'room': room.name | default(cover) if room else cover, 'window_sensor': sensor, 'require_window_closed': true, 'check_settle': true}] %}
-                    {% set pending_ns.sent = pending_ns.sent + [cover] %}
-                  {% endif %}
                 {% endif %}
               {% endfor %}
               {% set ns.pending = pending_ns.data %}
-              {% set ns.pending_sent = pending_ns.sent %}
+
+              {% if ns.op_mode == 'NIGHT' and ns.night_at > 0 and not ns.fin_sent and not ns.notify_pre and (now_ts - ns.night_at) >= (cover_settle_s | float(60)) and (ns.pre_sent_at <= 0 or now_ts >= ns.pre_sent_at + (notify_gap_s | float(300))) %}
+                {% set fin_ns = namespace(open=[]) %}
+                {% for cover in ns.pending %}
+                  {% set room = (rooms | selectattr('cover', 'eq', cover) | list | first) %}
+                  {% set sensor = room.window_sensor | default('') if room else '' %}
+                  {% if sensor and states(sensor) == 'on' and states(cover) != 'closed' %}
+                    {% set fin_ns.open = fin_ns.open + [room.name | default(cover) if room else cover] %}
+                  {% endif %}
+                {% endfor %}
+                {% if fin_ns.open | length > 0 and notify_list | length > 0 %}
+                  {% set ns.fin_windows = fin_ns.open %}
+                  {% set ns.notify_final = true %}
+                {% endif %}
+                {% set ns.fin_sent = true %}
+              {% endif %}
 
               {% set cmd_ns = namespace(data=[]) %}
               {% for cmd in ns.commands %}
@@ -573,7 +545,6 @@ actions:
                 'last_move_at': ns.last_move_at,
                 'last_move_dir': ns.last_move_dir,
                 'pending': ns.pending,
-                'pending_sent': ns.pending_sent,
                 'pre_sent': ns.pre_sent,
                 'fin_sent': ns.fin_sent,
                 'pre_sent_at': ns.pre_sent_at,
@@ -581,8 +552,6 @@ actions:
                 'skip_restart_close': ns.skip_restart_close,
                 'boot_pending': ns.boot_pending,
                 'need_confirm': ns.need_confirm,
-                'evening_seen': ns.evening_seen,
-                'evening_bright_pending': ns.evening_bright_pending,
                 'cycle_id': ns.cycle_id,
                 'commands': cmd_ns.data,
                 'pre_windows': ns.pre_windows,
@@ -605,14 +574,13 @@ actions:
             last_move_at: "{{ scan.last_move_at }}"
             last_move_dir: "{{ scan.last_move_dir }}"
             pending: "{{ scan.pending }}"
-            pending_sent: "{{ scan.pending_sent }}"
+            pre_sent: "{{ scan.pre_sent }}"
             fin_sent: "{{ scan.fin_sent }}"
+            pre_sent_at: "{{ scan.pre_sent_at }}"
             night_at: "{{ scan.night_at }}"
             skip_restart_close: "{{ scan.skip_restart_close }}"
             boot_pending: "{{ scan.boot_pending }}"
             need_confirm: "{{ scan.need_confirm }}"
-            evening_seen: "{{ scan.evening_seen }}"
-            evening_bright_pending: "{{ scan.evening_bright_pending }}"
             cycle_id: "{{ scan.cycle_id }}"
 
         - if:
@@ -703,9 +671,9 @@ actions:
                   - action: "{{ repeat.item }}"
                     continue_on_error: true
                     data:
-                      title: "Večerné tienenie dokončené"
+                      title: "Večerné tienenie: otvorené okná"
                       message: >-
-                        Večerné zatiahnutie prebehlo. Stále otvorené okná blokujú rolety:
+                        Niektoré rolety ostali otvorené, pretože sú stále otvorené okná:
                         {{ scan.fin_windows | join(', ') }}.
 
         - delay:
