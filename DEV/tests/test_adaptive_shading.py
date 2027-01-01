@@ -1,4 +1,4 @@
-"""Practical offline validation for adaptive shading V3.1.
+"""Practical offline validation for adaptive shading V3.2.
 
 These tests evaluate the real blueprint Jinja templates.
 Live Home Assistant runtime is not executed.
@@ -10,7 +10,13 @@ from pathlib import Path
 
 import yaml
 
-from jinja_controller import BLUEPRINT, JinjaController, extract_eval_template, load_blueprint_text
+from jinja_controller import (
+    BLUEPRINT,
+    JinjaController,
+    extract_eval_template,
+    load_blueprint_data,
+    load_blueprint_text,
+)
 
 
 ROOMS = [
@@ -60,6 +66,21 @@ def test_blueprint_keeps_legacy_inputs_and_has_no_helpers():
     assert inputs["day_section"]["input"]["lux_close_threshold"]["default"] == 600
     assert inputs["day_section"]["input"]["lux_open_threshold"]["default"] == 800
     assert BLUEPRINT.exists()
+    room_selector = inputs["room_config"]["selector"]["object"]
+    assert room_selector["multiple"] is True
+    assert room_selector["label_field"] == "name"
+    assert room_selector["description_field"] == "cover"
+    fields = room_selector["fields"]
+    assert list(fields) == ["name", "cover", "window_sensor"]
+    assert fields["name"]["required"] is True
+    assert fields["name"]["selector"]["text"] == {}
+    assert fields["cover"]["required"] is True
+    assert fields["cover"]["selector"]["entity"]["domain"] == "cover"
+    assert fields["cover"]["selector"]["entity"]["multiple"] is False
+    assert fields["window_sensor"]["required"] is False
+    assert fields["window_sensor"]["selector"]["entity"]["domain"] == "binary_sensor"
+    assert fields["window_sensor"]["selector"]["entity"]["multiple"] is False
+    assert data["blueprint"]["homeassistant"]["min_version"] == "2025.7.0"
 
 
 def test_short_cloud_does_not_close():
@@ -479,3 +500,52 @@ def test_jinja_boot_templates():
     assert boot["op_mode"] == "ADAPTIVE"
     text = load_blueprint_text()
     assert "BEGIN_CLOSE_OK" in text and "BEGIN_OPEN_OK" in text
+
+
+def test_legacy_room_config_list_is_compatible_with_selector():
+    data = load_blueprint_data()
+    fields = data["blueprint"]["input"]["room_config"]["selector"]["object"]["fields"]
+    legacy_rooms = [
+        {"name": "Obývčka", "cover": "cover.obyvacka", "window_sensor": "binary_sensor.okno_obyvacka"},
+        {"name": "Spálňa", "cover": "cover.spalna", "window_sensor": "binary_sensor.okno_spalna"},
+    ]
+    for room in legacy_rooms:
+        assert set(room) <= set(fields)
+        assert room["name"] and room["cover"]
+    ctl = JinjaController(legacy_rooms)
+    ctl.step()
+    ctl.commands.clear()
+    ctl.set_lux(400)
+    ctl.advance(16 * 60)
+    assert ctl.states("cover.obyvacka") == "closed"
+    assert ctl.states("cover.spalna") == "closed"
+    assert ctl.rooms == legacy_rooms
+
+
+def test_optional_window_sensor_omitted_empty_and_null():
+    cases = [
+        [{"name": "Izba", "cover": "cover.obyvacka"}],
+        [{"name": "Izba", "cover": "cover.obyvacka", "window_sensor": ""}],
+        [{"name": "Izba", "cover": "cover.obyvacka", "window_sensor": None}],
+    ]
+    for rooms in cases:
+        ctl = JinjaController(rooms)
+        assert ctl.rooms == [{"name": "Izba", "cover": "cover.obyvacka", "window_sensor": ""}]
+        ctl.step()
+        ctl.commands.clear()
+        ctl.set_lux(400)
+        ctl.advance(16 * 60)
+        assert ctl.states("cover.obyvacka") == "closed"
+        close_cmds = [c for c in closes(ctl) if c["cover"] == "cover.obyvacka"]
+        assert close_cmds
+        assert close_cmds[0]["window_sensor"] == ""
+        assert close_cmds[0]["require_window_closed"] is False
+
+        ctl = JinjaController(rooms)
+        ctl.step()
+        ctl.commands.clear()
+        enter_evening(ctl, lux=100)
+        ctl.advance(16 * 60)
+        assert ctl.vars["op_mode"] == "NIGHT"
+        assert ctl.states("cover.obyvacka") == "closed"
+        assert ctl.vars["pending"] == []

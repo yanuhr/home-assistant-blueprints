@@ -39,6 +39,15 @@ def load_blueprint_text() -> str:
     return BLUEPRINT.read_text(encoding="utf-8")
 
 
+def load_blueprint_data(text: str | None = None) -> dict:
+    return yaml.load(text if text is not None else load_blueprint_text(), Loader=Loader)
+
+
+def extract_rooms_template(text: str | None = None) -> str:
+    data = load_blueprint_data(text)
+    return data["actions"][0]["variables"]["rooms"]
+
+
 class StateObj:
     def __init__(self, entity_id: str, state: str, last_changed: float):
         self.entity_id = entity_id
@@ -84,6 +93,7 @@ class JinjaController:
         env.tests["iterable"] = lambda value: hasattr(value, "__iter__")
         env.tests["string"] = lambda value: isinstance(value, str)
         self.tpl = env.from_string(extract_eval_template(text))
+        self.rooms_tpl = env.from_string(extract_rooms_template(text))
         self.boot_cycle_tpl = env.from_string(extract_marked(text, "{# BEGIN_BOOT #}", "{# END_BOOT #}"))
         self.boot_mode_tpl = env.from_string(extract_marked(text, "{# BEGIN_MODE #}", "{# END_MODE #}"))
         self.win_ok_tpl = env.from_string(extract_marked(text, "{# BEGIN_WIN_OK #}", "{# END_WIN_OK #}"))
@@ -93,19 +103,23 @@ class JinjaController:
         self.ts = datetime(2026, 6, 1, 10, 0, 0).timestamp()
         self.entities: dict[str, str] = {"sensor.lux": "1200", "sun.sun": "above_horizon"}
         self.changed: dict[str, float] = {}
-        self.rooms = rooms
+        self.rooms = self.normalize_rooms(rooms)
         self.notify_list = notify if notify is not None else ["notify.phone"]
         self.sun_available = True
         self.cover_fail: set[str] = set()
         self.notify_fail: set[str] = set()
         self.commands: list[dict] = []
         self.notifications: list[dict] = []
-        for room in rooms:
+        for room in self.rooms:
             self.entities.setdefault(room["cover"], "open")
             if room.get("window_sensor"):
                 self.entities.setdefault(room["window_sensor"], "off")
         self.vars = self.base_vars()
         self.boot()
+
+    def normalize_rooms(self, rooms_raw) -> list[dict]:
+        rendered = self.rooms_tpl.render(rooms_raw=rooms_raw).strip()
+        return ast.literal_eval(rendered)
 
     def base_vars(self) -> dict:
         return {

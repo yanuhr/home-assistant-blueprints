@@ -1,7 +1,7 @@
-# Adaptívne tienenie V3.1 — viac miestností, zdieľaný lux senzor.
+# Adaptívne tienenie V3.2 — viac miestností, zdieľaný lux senzor.
 # Režimy: ADAPTIVE a NIGHT. Večerné okno je iba odvodený kontext.
 # Stav existuje iba počas behu automatizácie. Žiadne helpery ani externé úložisko.
-# Min HA: 2025.4.0
+# Min HA: 2025.7.0
 
 blueprint:
   name: Adaptívne tienenie - viac miestností (zdieľaný svetelný senzor)
@@ -17,7 +17,7 @@ blueprint:
     ostávajú zachované. Ďalšie vstupy majú predvolené hodnoty.
   domain: automation
   homeassistant:
-    min_version: 2025.4.0
+    min_version: 2025.7.0
 
   input:
     lux_sensor:
@@ -48,10 +48,33 @@ blueprint:
     room_config:
       name: Konfigurácia miestností
       description: >
-        Pre každú miestnosť vyberte roletu a voliteľne aj senzor okna.
+        Pridajte miestnosti a pre každú vyberte roletu a voliteľne aj senzor okna.
         Ak nie je senzor okna vybraný, roleta sa bude ovládať bez ohľadu na stav okna.
       selector:
-        object: {}
+        object:
+          multiple: true
+          label_field: name
+          description_field: cover
+          fields:
+            name:
+              label: Názov miestnosti
+              required: true
+              selector:
+                text: {}
+            cover:
+              label: Roleta
+              required: true
+              selector:
+                entity:
+                  domain: cover
+                  multiple: false
+            window_sensor:
+              label: Senzor okna
+              required: false
+              selector:
+                entity:
+                  domain: binary_sensor
+                  multiple: false
 
     day_section:
       name: Adaptívny režim
@@ -207,7 +230,15 @@ actions:
       window_settle: !input window_settle
       debug_mode: !input debug_mode
       rooms: >-
-        {{ rooms_raw if rooms_raw is iterable and rooms_raw is not string and rooms_raw is not mapping else [] }}
+        {% set rooms_ns = namespace(items=[]) %}
+        {% if rooms_raw is iterable and rooms_raw is not string and rooms_raw is not mapping %}
+          {% for room in rooms_raw %}
+            {% set raw_sensor = room.window_sensor | default('', true) %}
+            {% set sensor = raw_sensor if raw_sensor is string and raw_sensor | length > 0 else '' %}
+            {% set rooms_ns.items = rooms_ns.items + [{'name': room.name | default(''), 'cover': room.cover | default(''), 'window_sensor': sensor}] %}
+          {% endfor %}
+        {% endif %}
+        {{ rooms_ns.items }}
       dark_confirm_s: >-
         {% set d = dark_confirm %}
         {{ (d.hours | default(0) | int(0)) * 3600 + (d.minutes | default(0) | int(0)) * 60 + (d.seconds | default(0) | int(0)) if d is mapping else 900 }}
@@ -278,7 +309,7 @@ actions:
         continue_on_error: true
         data:
           name: Adaptívne tienenie
-          message: "Štart V3.1, režim={{ op_mode }}"
+          message: "Štart V3.2, režim={{ op_mode }}"
 
   - repeat:
       while:
